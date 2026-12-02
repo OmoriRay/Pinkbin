@@ -44,7 +44,7 @@ pub struct Legacy {
     pub min_age_days: u64,
     pub processes: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub root: String,
@@ -396,6 +396,25 @@ impl Catalog {
                             .all(|p| rule.processes.iter().any(|v| v.eq_ignore_ascii_case(p))),
                     "已有应用的进程保护不足",
                 )?;
+                if matches!(
+                    rule.id.as_str(),
+                    "app-github-desktop"
+                        | "app-postman"
+                        | "app-signal"
+                        | "app-bitwarden"
+                        | "app-element"
+                ) {
+                    check(
+                        rule.family == base.family
+                            && rule.locations == base.locations
+                            && rule.markers_any == base.markers_any
+                            && base.exclude.iter().all(|p| rule.exclude.contains(p))
+                            && !rule.partitions
+                            && !rule.logs
+                            && rule.maintenance.is_empty(),
+                        "桌面缓存目录、标记或排除项有误",
+                    )?;
+                }
             }
             check(maintenance_ok(&rule.maintenance), "未知日志或故障报告格式")?;
             if rule.family == "diagnostics" {
@@ -728,6 +747,32 @@ mod tests {
         assert_eq!(c.legacy.len(), 14);
         assert!(c.profiles.len() >= 20);
     }
+    #[test]
+    fn desktop_cache_profiles_reject_wider_external_rules() {
+        for (id, field, value) in [
+            ("app-github-desktop", "markers_any", serde_json::json!([])),
+            (
+                "app-postman",
+                "locations",
+                serde_json::json!([{"root":"roaming","path":"Other"}]),
+            ),
+            ("app-signal", "exclude", serde_json::json!([])),
+            ("app-bitwarden", "partitions", serde_json::json!(true)),
+            ("app-element", "logs", serde_json::json!(true)),
+        ] {
+            let text = edited(|v| {
+                let profile = v["profiles"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|p| p["id"] == id)
+                    .unwrap();
+                profile[field] = value;
+            });
+            assert!(Catalog::parse(&text).is_err(), "{id}: {field}");
+        }
+    }
+
     #[test]
     fn diagnostics_are_fixed_and_old_catalogs_do_not_acquire_new_formats() {
         for text in [

@@ -34,7 +34,7 @@ export function useScanSession() {
     setErr(session.error);
     if (session.invalidated) {
       applied.current = '';
-      useStore.setState(s => ({ root: null, rootKey: null, selectedPath: null, walkQueue: [], walkIndex: 0, chat: { ...s.chat, node: null, scaffoldId: null } }));
+      useStore.getState().clearScan();
     }
     const key = session.result_key ?? session.scan_id;
     if (session.status === 'completed' && session.result && applied.current !== key) {
@@ -63,13 +63,14 @@ export function useScanSession() {
     alive.current = true;
     const token = ++generation.current;
     let stop: (() => void) | undefined;
+    let detached = false;
     void onSharedScanInvalidated(() => {
-      if (!alive.current) return;
+      if (detached) return;
       clearTimeout(timer.current);
       void poll(generation.current);
-    }).then(unlisten => { if (alive.current) stop = unlisten; else unlisten(); });
+    }).then(unlisten => { if (!detached) stop = unlisten; else unlisten(); }).catch(() => { /* The scan can still read state on demand. */ });
     void poll(token);
-    return () => { alive.current = false; ++generation.current; clearTimeout(timer.current); stop?.(); };
+    return () => { detached = true; alive.current = false; clearTimeout(timer.current); stop?.(); };
     // The backend owns the job; effect cleanup only detaches this view.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

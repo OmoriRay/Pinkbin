@@ -7,10 +7,13 @@ import { isTauri } from '../env';
 import { getDiskCleanupScan, type DiskScanSession } from '../diskCleanerApi';
 import './cacheCleaner.css';
 import { DiskCleaner } from './DiskCleaner';
+import { loadCleanupView, saveCleanupView, type CleanupView } from '../cleanupViewState';
+import { restoreSelection, saveSelection } from '../recommendedSelection';
 
 type Stage = 'initial' | 'scanning' | 'preview' | 'executing' | 'complete' | 'error';
 const ruleIcons = { temp: FolderClock, chrome: Chrome, edge: HardDrive, brave: Chrome, firefox: Chrome, 'pip-cache': HardDrive, 'crash-dumps': FileWarning };
 const isActionable = (message: string) => /请.{0,12}(关闭|退出|重试|重新扫描)|先关闭/.test(message);
+const selectionKey = 'pinkbin.cache-selection.v1';
 
 function impact(rule: CacheRule) {
   if (rule.id === 'crash-dumps') return '旧故障的诊断资料将被清理，需要排查问题时请保留。';
@@ -29,7 +32,9 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
   const [recheckRequest, setRecheckRequest] = useState<{id: number; driveIds: string[]} | null>(null);
   const recheckSequence = useRef(0);
   const [error, setError] = useState('');
-  const [view, setView] = useState<'disk' | 'scan' | 'history'>('disk');
+  const restoredView = useRef(loadCleanupView()?.view);
+  const [view, setView] = useState<CleanupView>(restoredView.current ?? 'disk');
+  useEffect(() => { saveCleanupView({ view }); }, [view]);
   const [history, setHistory] = useState<CleanupHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -38,9 +43,11 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
   const alive = useRef(true);
   const operation = useRef(false);
   const request = useRef(0);
-  const shouldPoll = useRef(true); const starting = useRef(false); const startFailure = useRef('');
+  const shouldPoll = useRef(true);
+  const starting = useRef(false);
+  const failedStart = useRef<{ id: string; previousPlanId: string | undefined; message: string } | null>(null);
   const cacheScanId = useRef(''); const ignoredSession = useRef(''); const acceptedPlan = useRef('');
-  const settledScan = useRef(''); const userNavigated = useRef(false);
+  const settledScan = useRef(''); const userNavigated = useRef(!!restoredView.current);
   const restoringDiskSession = useRef<DiskScanSession | null>(null);
   const refreshSession = useRef<() => Promise<void>>(async () => {});
   const [connectionNotice, setConnectionNotice] = useState('');
@@ -70,6 +77,12 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
   const rawActionHints = plan ? [...new Set([...plan.warnings, ...plan.rules.flatMap((rule) => rule.message ? [rule.message] : [])].filter(isActionable))] : [];
   const applicationsToClose = rawActionHints.flatMap((hint) => { const match = hint.match(/请先关闭\s*(.+?)\s*后重新扫描/); return match ? [match[1]] : []; });
   const actionHints = applicationsToClose.length ? [`请先关闭 ${applicationsToClose.join('、')} 后重新扫描。`] : rawActionHints.slice(0, 1);
+
+  useEffect(() => {
+    if (stage === 'preview' && plan && !saveSelection(selectionKey, plan.plan_id, selected)) {
+      setConnectionNotice('本次选择暂时无法保存，刷新后请重新确认。');
+    }
+  }, [plan, selected, stage]);
 
   useEffect(() => {
     alive.current = true;
@@ -116,11 +129,28 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
   }, []);
 
   const applyCacheSession = (session: CacheScanSession | null) => {
+    const recovery = failedStart.current;
+    if (recovery) {
+      failedStart.current = null;
+      if (session?.scan_id !== recovery.id) {
+        shouldPoll.current = false;
+        operation.current = false;
+        if (recovery.previousPlanId && session?.status === 'completed' && session.preview?.plan_id === recovery.previousPlanId) {
+          // The previous plan is still valid. Keep its existing selection.
+          setStage('preview');
+          setConnectionNotice(`本次扫描未启动。仍显示上次结果。${recovery.message}`);
+        } else {
+          setPlan(null); setSelected(new Set()); setConnectionNotice('');
+          setError(recovery.message); setStage('error');
+        }
+        return;
+      }
+    }
     if (!session) {
       shouldPoll.current = false;
-      if (operation.current || startFailure.current) {
-        operation.current = false; setError(startFailure.current || '检查会话已结束，请重新扫描。');
-        startFailure.current = ''; setConnectionNotice(''); setStage('error');
+      if (operation.current) {
+        operation.current = false; setError('检查会话已结束，请重新扫描。');
+        setConnectionNotice(''); setStage('error');
       }
       return;
     }
@@ -133,15 +163,16 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
       const cacheTime = Date.parse(session.preview.created_at); const diskTime = Date.parse(diskSession.preview.created_at);
       preferCache = Number.isFinite(cacheTime) && Number.isFinite(diskTime) && cacheTime > diskTime;
     }
-    if (cacheScanId.current !== session.scan_id && !userNavigated.current && preferCache) setView('scan');
-    cacheScanId.current = session.scan_id; startFailure.current = ''; setConnectionNotice('');
+    if (preferCache && (session.status === 'running' || (cacheScanId.current !== session.scan_id && !userNavigated.current))) setView('scan');
+    cacheScanId.current = session.scan_id; setConnectionNotice('');
     if (session.status === 'running') { shouldPoll.current = true; operation.current = true; setStage('scanning'); return; }
     shouldPoll.current = false; operation.current = false; settledScan.current = session.scan_id;
     if (session.status === 'completed' && session.preview) {
       const next = session.preview;
       if (acceptedPlan.current !== next.plan_id) {
         acceptedPlan.current = next.plan_id; setPlan(next); setError('');
-        setSelected(new Set(next.rules.filter(rule => rule.status === 'ready' && rule.file_count > 0 && rule.id !== 'crash-dumps').map(rule => rule.id)));
+        const ready = next.rules.filter(rule => rule.status === 'ready' && rule.file_count > 0).map(rule => rule.id);
+        setSelected(restoreSelection(selectionKey, next.plan_id, ready, ready.filter(id => id !== 'crash-dumps')));
         setStage('preview');
       }
     } else { setPlan(null); setSelected(new Set()); setError(session.error || '检查未能完成，请重新扫描。'); setStage('error'); }
@@ -157,7 +188,11 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
         // 仅恢复时读取全盘会话，避免旧缓存结果抢走正在进行的全盘检查页签。
         const [cacheResult, diskResult] = await Promise.allSettled([getCacheCleanupScan(), recoverContext ? getDiskCleanupScan() : Promise.resolve(null)]);
         if (detached || !alive.current || requestId !== request.current) return;
-        if (recoverContext && diskResult.status === 'fulfilled') { restoringDiskSession.current = diskResult.value; recoverContext = false; }
+        if (recoverContext && diskResult.status === 'fulfilled') {
+          restoringDiskSession.current = diskResult.value;
+          if (diskResult.value?.status === 'running') setView('disk');
+          recoverContext = false;
+        }
         if (cacheResult.status === 'rejected') throw cacheResult.reason;
         applyCacheSession(cacheResult.value);
       }
@@ -174,7 +209,7 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
     if (view === 'history') panel.current?.querySelector('.cc-body')?.scrollTo({ top: 0 });
   }, [stage, view]);
 
-  const showHistory = async () => {
+  const showHistory = useCallback(async () => {
     if (executingRef.current || diskExecutingRef.current) return;
     const requestId = ++historyRequest.current;
     userNavigated.current = true; setView('history'); setHistoryLoading(true); setHistoryError('');
@@ -186,22 +221,29 @@ export function CacheCleaner({ onClose }: { onClose: () => void }) {
     } finally {
       if (alive.current && requestId === historyRequest.current) setHistoryLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (restoredView.current === 'history') void showHistory();
+  }, [showHistory]);
 
   const scan = async () => {
     if (operation.current || diskBusy || diskExecutingRef.current) return;
     operation.current = true;
     const requestId = ++request.current;
-    starting.current = true; shouldPoll.current = true; startFailure.current = ''; ignoredSession.current = ''; acceptedPlan.current = ''; settledScan.current = '';
+    const id = crypto.randomUUID();
+    const previousPlanId = stage === 'preview' ? plan?.plan_id : undefined;
+    starting.current = true; shouldPoll.current = true; failedStart.current = null; ignoredSession.current = ''; settledScan.current = '';
     userNavigated.current = true; setConnectionNotice('');
-    setView('scan'); setStage('scanning'); setError(''); setPlan(null); setResult(null); setSelected(new Set());
+    setView('scan'); setStage('scanning'); setError(''); setResult(null);
     try {
-      const next = await startCacheCleanupScan();
+      const next = await startCacheCleanupScan(id);
       if (!alive.current || requestId !== request.current) return;
       starting.current = false; applyCacheSession(next);
     } catch (err) {
       if (alive.current && requestId === request.current) {
-        starting.current = false; shouldPoll.current = true; startFailure.current = String(err);
+        starting.current = false;
+        failedStart.current = { id, previousPlanId, message: err instanceof Error ? err.message : String(err) };
         setConnectionNotice('正在重新连接后台检查，请稍候…'); await refreshSession.current();
       }
     }

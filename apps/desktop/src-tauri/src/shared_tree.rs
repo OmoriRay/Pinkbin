@@ -128,8 +128,6 @@ pub(crate) struct TreeSink {
     compiled: Arc<Vec<CompiledScaffold>>,
     pub trees: HashMap<PathBuf, Arc<Node>>,
     pub limited: bool,
-    pub blocked: HashMap<PathBuf, Vec<String>>,
-    current_root: PathBuf,
 }
 pub(crate) fn excluded(path: &Path) -> bool {
     path.file_name().is_some_and(|s| {
@@ -147,18 +145,7 @@ impl TreeSink {
             compiled,
             trees: HashMap::new(),
             limited: false,
-            blocked: HashMap::new(),
-            current_root: PathBuf::new(),
         }
-    }
-    pub fn begin_root(&mut self, root: &Path) {
-        self.current_root = root.into();
-    }
-    pub fn blocked(&mut self, name: &str) {
-        self.blocked
-            .entry(self.current_root.clone())
-            .or_default()
-            .push(name.into());
     }
     pub fn file(&mut self, path: &Path, bytes: u64) {
         if path.as_os_str().len() > 4096 {

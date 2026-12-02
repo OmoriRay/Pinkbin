@@ -1,17 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, ChevronDown, FolderOpen, Copy } from 'lucide-react';
 import type { Node } from '../types';
+import { restoreTreeExpansion, saveTreeExpansion } from '../treeViewState';
 import { formatBytes, formatCount } from '../format';
-import { api } from '../api';
+import { revealInExplorer } from '../api';
 import { ContextMenu, type ContextMenuState } from './ContextMenu';
 
 type Props = {
   root: Node;
+  rootKey: string | null;
   selectedPath: string | null;
   onSelect: (p: string) => void;
 };
 
-export function TreeView({ root, selectedPath, onSelect }: Props) {
+export function TreeView({ root, rootKey, selectedPath, onSelect }: Props) {
+  const [expanded, setExpanded] = useState(() => restoreTreeExpansion(root, rootKey));
+  useEffect(() => { saveTreeExpansion(rootKey, expanded); }, [rootKey, expanded]);
+  const toggle = (path: string) => setExpanded(current => {
+    const next = new Set(current);
+    if (current.has(path)) next.delete(path);
+    else next.add(path);
+    return next;
+  });
+
   const [ctx, setCtx] = useState<ContextMenuState | null>(null);
   const [copyMessage, setCopyMessage] = useState('');
   const copyTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -44,7 +55,7 @@ export function TreeView({ root, selectedPath, onSelect }: Props) {
         {
           label: '在文件管理器中打开',
           icon: <FolderOpen size={12} />,
-          onClick: () => { api.revealInExplorer(node.path).catch(() => { /* path may have been deleted */ }); },
+          onClick: () => { revealInExplorer(node.path).catch(() => { /* path may have been deleted */ }); },
         },
         {
           label: '复制路径',
@@ -79,7 +90,8 @@ export function TreeView({ root, selectedPath, onSelect }: Props) {
           onSelect={onSelect}
           onCtx={openCtx}
           onCopy={copyInfo}
-          initialOpen
+          expanded={expanded}
+          onToggle={toggle}
         />
       </div>
       <ContextMenu state={ctx} onClose={() => setCtx(null)} />
@@ -140,7 +152,8 @@ function Row({
   onSelect,
   onCtx,
   onCopy,
-  initialOpen = false,
+  expanded,
+  onToggle,
 }: {
   node: Node;
   parentSize: number;
@@ -149,9 +162,10 @@ function Row({
   onSelect: (p: string) => void;
   onCtx: (e: React.MouseEvent, node: Node) => void;
   onCopy: (node: Node) => Promise<void>;
-  initialOpen?: boolean;
+  expanded: ReadonlySet<string>;
+  onToggle: (path: string) => void;
 }) {
-  const [open, setOpen] = useState(initialOpen);
+  const open = expanded.has(node.path);
   const hasKids = (node.children?.length ?? 0) > 0;
   const sel = node.path === selectedPath;
   const pct = parentSize > 0 ? (node.size / parentSize) * 100 : 0;
@@ -173,7 +187,7 @@ function Row({
         <div className="col-name" style={{ paddingLeft: 4 + depth * 14 }}>
           <span
             className="caret"
-            onClick={(e) => { e.stopPropagation(); if (hasKids) setOpen((v) => !v); }}
+            onClick={(e) => { e.stopPropagation(); if (hasKids) onToggle(node.path); }}
           >
             {hasKids
               ? (open ? <ChevronDown size={11} /> : <ChevronRight size={11} />)
@@ -203,6 +217,8 @@ function Row({
           onSelect={onSelect}
           onCtx={onCtx}
           onCopy={onCopy}
+          expanded={expanded}
+          onToggle={onToggle}
         />
       ))}
     </>

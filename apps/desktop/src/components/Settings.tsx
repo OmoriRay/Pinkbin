@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { X, CheckCircle2, Eye, EyeOff, Settings2, PlugZap } from 'lucide-react';
-import { api } from '../api';
 import { isTauri } from '../env';
 import type { AppInfoState } from '../appInfo';
 import {
@@ -95,17 +94,14 @@ export function Settings({ onClose, appInfo }: Props) {
     }
   };
 
-  const save = async () => {
+  const save = () => {
     setErr(null); setMsg(null);
     if (!baseUrl.trim()) { setErr('请填 Base URL'); return; }
     if (!model.trim())   { setErr('请填 Model 名'); return; }
     if (needsKey && !apiKey.trim()) { setErr('请填 API Key'); return; }
     try {
       saveSettings({ provider, model: model.trim(), apiKey: apiKey.trim(), baseUrl: baseUrl.trim(), providerOverride, connectionMode });
-      if (isTauri) {
-        await api.setAdvisor(provider, model.trim(), needsKey ? apiKey.trim() : undefined, baseUrl.trim());
-      }
-      setMsg(testResult ? '已保存配置' : '已保存配置 · 尚未验证连接');
+      setMsg(testResult?.kind === 'success' ? '已保存配置' : '已保存配置 · 尚未验证连接');
       setSaved(true);
     } catch (e) {
       setErr(String(e));

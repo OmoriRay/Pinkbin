@@ -10,9 +10,13 @@ fn main() -> anyhow::Result<()> {
     let mut errors = 0usize;
     for path in args {
         let text = std::fs::read_to_string(&path)?;
-        match toml::from_str::<Scaffold>(&text) {
-            Ok(s) => {
-                if s.scopes.is_empty() {
+        // Tag-only manifests declare an explicit empty scope list. Keep warning on omissions.
+        match toml::from_str::<toml::Table>(&text).and_then(|table| {
+            let declared = table.contains_key("scope") || table.contains_key("scopes");
+            table.try_into::<Scaffold>().map(|s| (s, declared))
+        }) {
+            Ok((s, declared)) => {
+                if s.scopes.is_empty() && !declared {
                     eprintln!("WARN: {} has no scopes", path);
                 }
                 println!("ok: {} ({})", path, s.id);

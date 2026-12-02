@@ -1,0 +1,11 @@
+id = "rust-cargo"
+name = "Rust Cargo"
+homepage = "https://doc.rust-lang.org/cargo/guide/cargo-home.html"
+risk = "low"
+disclaimer = "标记包含 Cargo 程序和注册表缓存标记的工具目录。"
+detect = []
+scope = []
+
+[match]
+name_contains = [".cargo"]
+must_have_child = ["bin/cargo.exe", "registry/CACHEDIR.TAG"]

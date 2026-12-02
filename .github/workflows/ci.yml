@@ -53,5 +53,7 @@ jobs:
         with:
           node-version: 20
           cache: pnpm
-      - run: pnpm install --frozen-lockfile=false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C apps/desktop lint
+      - run: pnpm -C apps/desktop test:refresh
       - run: pnpm -C apps/desktop build

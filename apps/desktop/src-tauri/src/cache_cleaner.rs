@@ -94,7 +94,7 @@ impl RecommendedPreview {
     }
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RecommendationCategory {
     ApplicationCache,
@@ -219,7 +219,7 @@ fn execute_recommended_with_running(
     roaming: Option<&Path>,
     available_roots: &[PathBuf],
     app_data: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
 ) -> Result<CleanupResult, String> {
     if plan
         .snapshot
@@ -299,7 +299,7 @@ impl RecommendedTarget {
     }
     pub(super) fn valid_with_running(
         &self,
-        running: &impl Fn(&str) -> Result<bool, String>,
+        running: &impl Fn(&[String]) -> Result<bool, String>,
         held: Option<&File>,
     ) -> bool {
         RECOMMENDED_IDS.contains(&self.rule)
@@ -387,7 +387,9 @@ pub fn get_cache_cleanup_scan(
 pub fn start_cache_cleanup_scan(
     app: tauri::AppHandle,
     state: State<'_, CacheCleanerState>,
+    scan_id: String,
 ) -> Result<CacheScanSession, String> {
+    crate::disk_cleaner::validate_scan_id(&scan_id)?;
     crate::rule_catalog::ensure_ready()?;
     if let Some(session) = session_snapshot(state.inner())?.filter(|s| s.status == "running") {
         return Ok(session);
@@ -398,7 +400,7 @@ pub fn start_cache_cleanup_scan(
     let shared = state.inner().clone();
     let generation = begin_scan(&shared)?;
     let session = CacheScanSession {
-        scan_id: format!("cache-{generation}"),
+        scan_id,
         status: "running",
         preview: None,
         error: None,
@@ -494,28 +496,6 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-#[tauri::command]
-pub async fn preview_cache_cleanup(
-    app: tauri::AppHandle,
-    state: State<'_, CacheCleanerState>,
-) -> Result<Preview, String> {
-    crate::rule_catalog::ensure_ready()?;
-    let operation = crate::disk_cleaner::reserve_operation()?;
-    let base = app.path().local_data_dir().map_err(err)?;
-    let roaming = app.path().data_dir().map_err(err)?;
-    let shared = state.inner().clone();
-    let generation = begin_scan(&shared)?;
-    tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let (snapshot, preview) = scan_with_roaming(&base, Some(&roaming), browser_running);
-        let snapshot = snapshot?;
-        finish_scan(&shared, generation, snapshot)?;
-        Ok(preview)
-    })
-    .await
-    .map_err(err)?
-}
-
 fn begin_scan(state: &CacheCleanerState) -> Result<u64, String> {
     let mut inner = state.0.lock().map_err(err)?;
     if inner.executing {
@@ -527,6 +507,7 @@ fn begin_scan(state: &CacheCleanerState) -> Result<u64, String> {
     Ok(inner.generation)
 }
 
+#[cfg(test)]
 fn finish_scan(
     state: &CacheCleanerState,
     generation: u64,
@@ -573,7 +554,7 @@ pub async fn execute_cache_cleanup(
             &rule_ids,
             &log,
             &app_data,
-            browser_running,
+            processes_running,
             crate::direct_delete::delete,
         )
     })
@@ -588,7 +569,7 @@ fn execute_recorded_snapshot(
     ids: &[String],
     log: &Path,
     app_data: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
     execute_recorded_snapshot_with_roaming(
@@ -605,7 +586,7 @@ fn execute_recorded_snapshot_with_roaming(
     ids: &[String],
     log: &Path,
     app_data: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
     let plan_id = snapshot.id.clone();
@@ -783,8 +764,15 @@ fn directory_stamp(path: &Path) -> io::Result<Stamp> {
     }
 }
 
-#[cfg(windows)]
 pub(super) fn browser_running(name: &str) -> Result<bool, String> {
+    processes_running(&[name])
+}
+
+#[cfg(windows)]
+pub(super) fn processes_running(names: &[impl AsRef<str>]) -> Result<bool, String> {
+    if names.is_empty() {
+        return Ok(false);
+    }
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::{
@@ -817,7 +805,11 @@ pub(super) fn browser_running(name: &str) -> Result<bool, String> {
                 .iter()
                 .position(|x| *x == 0)
                 .unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(name) {
+            let executable = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if names
+                .iter()
+                .any(|name| executable.eq_ignore_ascii_case(name.as_ref()))
+            {
                 return Ok(true);
             }
             if Process32NextW(handle, &mut entry) == 0 {
@@ -831,7 +823,10 @@ pub(super) fn browser_running(name: &str) -> Result<bool, String> {
     }
 }
 #[cfg(not(windows))]
-pub(super) fn browser_running(_: &str) -> Result<bool, String> {
+pub(super) fn processes_running(names: &[impl AsRef<str>]) -> Result<bool, String> {
+    if names.is_empty() {
+        return Ok(false);
+    }
     Err("当前仅支持 Windows 缓存清理".into())
 }
 
@@ -951,13 +946,11 @@ fn processes(id: &str) -> (&'static str, &'static [String]) {
 
 fn processes_closed(
     id: &str,
-    running: &impl Fn(&str) -> Result<bool, String>,
+    running: &impl Fn(&[String]) -> Result<bool, String>,
 ) -> Result<(), String> {
     let (name, executables) = processes(id);
-    for executable in executables {
-        if running(executable)? {
-            return Err(format!("请先关闭 {name} 后重新扫描"));
-        }
+    if !executables.is_empty() && running(executables)? {
+        return Err(format!("请先关闭 {name} 后重新扫描"));
     }
     Ok(())
 }
@@ -1146,11 +1139,6 @@ fn scan_filtered(
             status: "empty".into(),
             message: None,
         };
-        let blocked = if id == "nvidia-shader" {
-            Some("请按 NVIDIA 官方指引清理；当前仅查看占用".to_owned())
-        } else {
-            processes_closed(id, &running).err()
-        };
         let anchor = if electron_app(id).is_some() {
             match roaming_anchor.as_ref() {
                 Some((path, _)) => path.as_path(),
@@ -1184,6 +1172,19 @@ fn scan_filtered(
                 preview.rules.push(rule);
                 continue;
             }
+        };
+        let blocked = if id == "nvidia-shader" {
+            Some("请按 NVIDIA 官方指引清理；当前仅查看占用".to_owned())
+        } else {
+            processes_closed(id, &|names| {
+                for name in names {
+                    if running(name)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .err()
         };
         let mut found_root = false;
         let mut incomplete = false;
@@ -1372,10 +1373,11 @@ fn log_event(
     detail: &str,
 ) -> Result<(), String> {
     let event = serde_json::json!({"at":chrono::Utc::now().to_rfc3339(),"plan_id":plan,"path":path,"status":status,"detail":detail});
-    serde_json::to_writer(&mut *file, &event).map_err(err)?;
-    file.write_all(b"\n").map_err(err)?;
-    file.flush().map_err(err)?;
-    file.sync_data().map_err(err)
+    let mut row = serde_json::to_vec(&event).map_err(err)?;
+    row.push(b'\n');
+    file.write_all(&row)
+        .and_then(|_| file.sync_data())
+        .map_err(err)
 }
 
 #[cfg(test)]
@@ -1384,7 +1386,7 @@ fn execute_snapshot(
     current_base: &Path,
     ids: &[String],
     log: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
     execute_snapshot_with_roaming(snapshot, current_base, None, ids, log, running, recycle)
@@ -1396,7 +1398,7 @@ fn execute_snapshot_with_roaming(
     roaming: Option<&Path>,
     ids: &[String],
     log: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     mut recycle: impl FnMut(&Path, &File) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
     execute_snapshot_with_logger_with_roaming(
@@ -1417,7 +1419,7 @@ fn execute_snapshot_with_logger(
     current_base: &Path,
     ids: &[String],
     log: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
     logger: impl FnMut(&mut File, &str, &Path, &str, &str) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
@@ -1441,7 +1443,7 @@ fn execute_snapshot_with_logger_with_roaming(
     roaming: Option<&Path>,
     ids: &[String],
     log: &Path,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     mut recycle: impl FnMut(&Path, &File) -> Result<(), String>,
     mut logger: impl FnMut(&mut File, &str, &Path, &str, &str) -> Result<(), String>,
 ) -> Result<CleanupResult, String> {
@@ -1934,7 +1936,12 @@ mod tests {
                 Some(roaming.path()),
                 &[id.into()],
                 &local.path().join("audit"),
-                |name| Ok(started.get() && name.eq_ignore_ascii_case(executable)),
+                |names| {
+                    Ok(started.get()
+                        && names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(executable)))
+                },
                 |_, _| panic!("application started after pending log"),
                 |file, plan, path, status, detail| {
                     log_event(file, plan, path, status, detail)?;
@@ -2608,7 +2615,7 @@ mod tests {
                 t.path(),
                 &[id.into()],
                 &t.path().join("log/a.jsonl"),
-                |name| Ok(name == executable),
+                |names| Ok(names.iter().any(|name| name == executable)),
                 |_, _| panic!("running application"),
             )
             .unwrap();
@@ -2620,10 +2627,9 @@ mod tests {
                 t.path(),
                 &[id.into()],
                 &t.path().join("log/a.jsonl"),
-                |name| {
-                    if name != executable {
-                        return Ok(false);
-                    }
+                |names| {
+                    assert!(names.iter().any(|name| name == executable));
+
                     checks.set(checks.get() + 1);
                     Ok(checks.get() > 1)
                 },

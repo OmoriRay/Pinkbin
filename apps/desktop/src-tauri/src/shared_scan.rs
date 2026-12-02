@@ -1,6 +1,6 @@
 //! One physical discovery at a time; consumers share recent immutable inventories.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -10,7 +10,6 @@ use std::{
 };
 const TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) trait Inventory: Send + Sync {
-    fn roots(&self) -> &[PathBuf];
     fn fresh(&self) -> bool;
 }
 
@@ -18,28 +17,17 @@ pub(crate) trait Inventory: Send + Sync {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread};
-    struct Data {
-        roots: Vec<PathBuf>,
-        valid: Arc<AtomicBool>,
-    }
+    struct Data(AtomicBool);
     impl Inventory for Data {
-        fn roots(&self) -> &[PathBuf] {
-            &self.roots
-        }
         fn fresh(&self) -> bool {
-            self.valid.load(Ordering::Acquire)
+            self.0.load(Ordering::Acquire)
         }
     }
     fn roots(s: &[&str]) -> Vec<PathBuf> {
         s.iter().map(PathBuf::from).collect()
     }
-    fn data(paths: &[PathBuf], seed: Option<Arc<Data>>) -> Data {
-        let mut roots = seed.map_or(vec![], |v| v.roots.clone());
-        roots.extend_from_slice(paths);
-        Data {
-            roots,
-            valid: Arc::new(AtomicBool::new(true)),
-        }
+    fn data(paths: &[PathBuf]) -> Vec<Data> {
+        paths.iter().map(|_| Data(AtomicBool::new(true))).collect()
     }
     fn cancel() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
@@ -56,13 +44,7 @@ mod tests {
         let c = Coordinator::default();
         let all = roots(&["C", "D", "E"]);
         let first = c
-            .ensure(
-                &all[..1],
-                false,
-                cancel(),
-                |_| {},
-                |r, s, _, _| Ok(data(r, s)),
-            )
+            .ensure(&all[..1], false, cancel(), |_| {}, |r, _, _| Ok(data(r)))
             .unwrap();
         let home = c
             .ensure(
@@ -70,24 +52,27 @@ mod tests {
                 false,
                 cancel(),
                 |_| {},
-                |_, _, _, _| panic!("unexpected traversal"),
+                |_, _, _| panic!("unexpected traversal"),
             )
             .unwrap();
         assert!(home.reused);
-        assert!(Arc::ptr_eq(&first.data, &home.data));
+        assert!(Arc::ptr_eq(&first.drives[0].1, &home.drives[0].1));
         let next = c
             .ensure(
                 &all,
                 false,
                 cancel(),
                 |_| {},
-                |r, s, _, _| {
+                |r, _, _| {
                     assert_eq!(r, &all[1..]);
-                    Ok(data(r, s))
+                    Ok(data(r))
                 },
             )
             .unwrap();
-        assert_eq!(next.data.roots, all);
+        assert_eq!(
+            next.drives.iter().map(|(root, _)| root).collect::<Vec<_>>(),
+            all.iter().collect::<Vec<_>>()
+        );
         assert_eq!(c.runs(), 2);
     }
     #[test]
@@ -104,11 +89,11 @@ mod tests {
                     false,
                     cancel(),
                     |_| {},
-                    |r, s, _, report| {
+                    |r, _, report| {
                         report(SharedProgress::default());
                         tx.send(()).unwrap();
                         go.lock().unwrap().recv().unwrap();
-                        Ok(data(r, s))
+                        Ok(data(r))
                     },
                 )
                 .unwrap()
@@ -120,17 +105,15 @@ mod tests {
                     true,
                     cancel(),
                     |_| {},
-                    |_, _, _, _| panic!("duplicate traversal"),
+                    |_, _, _| panic!("duplicate traversal"),
                 )
                 .unwrap()
             });
             wait_for(|| c.inner.lock().unwrap().watchers.len() == 2);
-            // Give the waiting consumer a chance to accept the active scope.
-            wait_for(|| c.inner.lock().unwrap().next == 2);
             release.send(()).unwrap();
             let a = owner.join().unwrap();
             let b = waiter.join().unwrap();
-            assert!(Arc::ptr_eq(&a.data, &b.data));
+            assert!(Arc::ptr_eq(&a.drives[0].1, &b.drives[0].1));
             assert_eq!(c.runs(), 1);
         });
     }
@@ -139,54 +122,53 @@ mod tests {
         let c = Coordinator::default();
         let paths = roots(&["C"]);
         let first = c
-            .ensure(&paths, false, cancel(), |_| {}, |r, s, _, _| Ok(data(r, s)))
+            .ensure(&paths, false, cancel(), |_| {}, |r, _, _| Ok(data(r)))
             .unwrap();
         let second = c
-            .ensure(
-                &paths,
-                true,
-                cancel(),
-                |_| {},
-                |r, s, _, _| {
-                    assert!(s.is_none());
-                    Ok(data(r, s))
-                },
-            )
+            .ensure(&paths, true, cancel(), |_| {}, |r, _, _| Ok(data(r)))
             .unwrap();
         assert!(second.epoch > first.epoch);
-        assert!(!Arc::ptr_eq(&first.data, &second.data));
+        assert!(!Arc::ptr_eq(&first.drives[0].1, &second.drives[0].1));
         c.invalidate();
         assert!(c.peek().is_none());
         assert!(c.epoch() > second.epoch);
     }
     #[test]
-    fn expired_inventory_is_not_used_or_renewed_by_a_new_scope() {
+    fn expiry_during_supplement_keeps_the_new_drive() {
         let c = Coordinator::default();
         let paths = roots(&["C", "D"]);
         let first = c
+            .ensure(&paths[..1], false, cancel(), |_| {}, |r, _, _| Ok(data(r)))
+            .unwrap();
+        let mut traced = Vec::new();
+        let all = c
             .ensure(
-                &paths[..1],
+                &paths,
                 false,
                 cancel(),
                 |_| {},
-                |r, s, _, _| Ok(data(r, s)),
+                |r, _, _| {
+                    traced.extend_from_slice(r);
+                    if r == &paths[1..] {
+                        first.drives[0].1 .0.store(false, Ordering::Release);
+                    }
+                    Ok(data(r))
+                },
             )
             .unwrap();
-        first.data.valid.store(false, Ordering::Release);
-        assert!(c.peek().is_none());
-        c.ensure(
-            &paths,
-            false,
-            cancel(),
-            |_| {},
-            |r, s, _, _| {
-                assert!(s.is_none());
-                assert_eq!(r, paths);
-                Ok(data(r, s))
-            },
-        )
-        .unwrap();
-        assert_eq!(c.runs(), 2);
+        assert_eq!(traced, roots(&["D", "C"]));
+        assert!(!Arc::ptr_eq(&first.drives[0].1, &all.drives[0].1));
+        let d = c
+            .ensure(
+                &paths[1..],
+                false,
+                cancel(),
+                |_| {},
+                |_, _, _| panic!("D should be fresh"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&all.drives[1].1, &d.drives[0].1));
+        assert_eq!(c.runs(), 3);
     }
     #[test]
     fn cancel_one_consumer_keeps_job_needed_by_another() {
@@ -203,12 +185,12 @@ mod tests {
                     false,
                     owner_cancel.clone(),
                     |_| {},
-                    |r, s, physical, report| {
+                    |r, physical, report| {
                         tx.send(()).unwrap();
                         go.lock().unwrap().recv().unwrap();
                         report(SharedProgress::default());
                         assert!(!physical.load(Ordering::Acquire));
-                        Ok(data(r, s))
+                        Ok(data(r))
                     },
                 )
             });
@@ -219,7 +201,7 @@ mod tests {
                     false,
                     cancel(),
                     |_| {},
-                    |_, _, _, _| panic!("duplicate traversal"),
+                    |_, _, _| panic!("duplicate traversal"),
                 )
             });
             wait_for(|| c.inner.lock().unwrap().watchers.len() == 2);
@@ -242,15 +224,17 @@ mod tests {
                 false,
                 token.clone(),
                 |_| {},
-                |r, s, physical, report| {
+                |r, physical, report| {
                     if invalidate {
                         c.invalidate();
                     } else {
                         token.store(true, Ordering::Release);
                     }
-                    report(SharedProgress::default());
-                    assert!(physical.load(Ordering::Acquire));
-                    Ok(data(r, s))
+                    if invalidate {
+                        report(SharedProgress::default());
+                        assert!(physical.load(Ordering::Acquire));
+                    }
+                    Ok(data(r))
                 },
             );
             assert!(result.is_err());
@@ -267,12 +251,12 @@ mod tests {
                 false,
                 cancel(),
                 |_| {},
-                |_, _, _, _| panic!("fixture failure")
+                |_, _, _| panic!("fixture failure")
             )
             .is_err());
         assert!(c.inner.lock().unwrap().active.is_none());
         assert!(c
-            .ensure(&paths, false, cancel(), |_| {}, |r, s, _, _| Ok(data(r, s)))
+            .ensure(&paths, false, cancel(), |_| {}, |r, _, _| Ok(data(r)))
             .is_ok());
     }
 }
@@ -297,7 +281,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
 }
 struct Inner<T> {
-    ready: Option<Arc<T>>,
+    ready: HashMap<PathBuf, Arc<T>>,
     active: Option<Active>,
     watchers: HashMap<u64, Watcher>,
     next: u64,
@@ -308,7 +292,7 @@ struct Inner<T> {
 impl<T> Default for Inner<T> {
     fn default() -> Self {
         Self {
-            ready: None,
+            ready: HashMap::new(),
             active: None,
             watchers: HashMap::new(),
             next: 0,
@@ -331,7 +315,7 @@ impl<T> Default for Coordinator<T> {
     }
 }
 pub(crate) struct ResultView<T> {
-    pub data: Arc<T>,
+    pub drives: Vec<(PathBuf, Arc<T>)>,
     pub epoch: u64,
     pub reused: bool,
 }
@@ -360,10 +344,14 @@ fn reconcile<T>(s: &mut Inner<T>) {
 }
 impl<T: Inventory> Coordinator<T> {
     pub fn peek(&self) -> Option<ResultView<T>> {
-        let s = self.inner.lock().ok()?;
-        let data = s.ready.as_ref().filter(|v| v.fresh())?.clone();
-        Some(ResultView {
-            data,
+        let mut s = self.inner.lock().ok()?;
+        s.ready.retain(|_, capture| capture.fresh());
+        (!s.ready.is_empty()).then(|| ResultView {
+            drives: s
+                .ready
+                .iter()
+                .map(|(root, data)| (root.clone(), data.clone()))
+                .collect(),
             epoch: s.epoch,
             reused: true,
         })
@@ -374,7 +362,7 @@ impl<T: Inventory> Coordinator<T> {
     pub fn invalidate(&self) {
         if let Ok(mut s) = self.inner.lock() {
             s.epoch += 1;
-            s.ready = None;
+            s.ready.clear();
             if let Some(a) = &s.active {
                 a.cancel.store(true, Ordering::Release)
             }
@@ -398,10 +386,9 @@ impl<T: Inventory> Coordinator<T> {
         mut on_progress: impl FnMut(SharedProgress),
         mut build: impl FnMut(
             &[PathBuf],
-            Option<Arc<T>>,
             &AtomicBool,
             &mut dyn FnMut(SharedProgress),
-        ) -> Result<T, String>,
+        ) -> Result<Vec<T>, String>,
     ) -> Result<ResultView<T>, String> {
         let mut s = self.inner.lock().map_err(|e| e.to_string())?;
         let force = force
@@ -425,6 +412,7 @@ impl<T: Inventory> Coordinator<T> {
         };
         let started = Instant::now();
         let mut force = force;
+        let mut built = HashSet::new();
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("检查已取消".into());
@@ -433,21 +421,16 @@ impl<T: Inventory> Coordinator<T> {
                 return Err("等待共享检查超时，请重试".into());
             }
             let mut s = self.inner.lock().map_err(|e| e.to_string())?;
-            if s.ready.as_ref().is_some_and(|r| !r.fresh()) {
-                s.ready = None;
-            }
-            if !force {
-                if let Some(ready) = s
-                    .ready
-                    .as_ref()
-                    .filter(|r| roots.iter().all(|root| r.roots().contains(root)))
-                {
-                    return Ok(ResultView {
-                        data: ready.clone(),
-                        epoch: s.epoch,
-                        reused: true,
-                    });
-                }
+            s.ready.retain(|_, capture| capture.fresh());
+            if !force && roots.iter().all(|root| s.ready.contains_key(root)) {
+                return Ok(ResultView {
+                    drives: roots
+                        .iter()
+                        .map(|root| (root.clone(), s.ready[root].clone()))
+                        .collect(),
+                    epoch: s.epoch,
+                    reused: roots.iter().any(|root| !built.contains(root)),
+                });
             }
             if s.active
                 .as_ref()
@@ -465,16 +448,18 @@ impl<T: Inventory> Coordinator<T> {
                 on_progress(p);
                 continue;
             }
-            let seed = if force { None } else { s.ready.clone() };
-            let missing = roots
-                .iter()
-                .filter(|r| seed.as_ref().is_none_or(|seed| !seed.roots().contains(r)))
-                .cloned()
-                .collect::<Vec<_>>();
             if force {
                 s.epoch += 1;
-                s.ready = None;
+                for root in roots {
+                    s.ready.remove(root);
+                }
+                force = false;
             }
+            let missing = roots
+                .iter()
+                .filter(|root| !s.ready.contains_key(*root))
+                .cloned()
+                .collect::<Vec<_>>();
             let epoch = s.epoch;
             let physical_cancel = Arc::new(AtomicBool::new(false));
             s.physical_runs += 1;
@@ -496,36 +481,32 @@ impl<T: Inventory> Coordinator<T> {
                 }
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                build(&missing, seed, &physical_cancel, &mut report)
+                build(&missing, &physical_cancel, &mut report)
             }))
             .unwrap_or_else(|_| Err("共享检查任务异常，请重试".into()));
             let mut s = self.inner.lock().map_err(|e| e.to_string())?;
+            reconcile(&mut s);
             let still_current =
                 s.epoch == epoch && s.active.as_ref().is_some_and(|a| a.epoch == epoch);
             s.active = None;
             let result = match result {
-                Ok(value)
+                Ok(values)
                     if still_current
                         && !physical_cancel.load(Ordering::Acquire)
-                        && value.fresh() =>
+                        && values.len() == missing.len()
+                        && values.iter().all(Inventory::fresh) =>
                 {
-                    let value = Arc::new(value);
-                    s.ready = Some(value.clone());
-                    Ok(ResultView {
-                        data: value,
-                        epoch,
-                        reused: false,
-                    })
+                    built.extend(missing.iter().cloned());
+                    s.ready
+                        .extend(missing.into_iter().zip(values.into_iter().map(Arc::new)));
+                    Ok(())
                 }
                 Ok(_) => Err("检查已取消、结果已过期或文件发生变化，请重新检查".into()),
                 Err(e) => Err(e),
             };
             self.changed.notify_all();
             drop(s);
-            if cancel.load(Ordering::Acquire) {
-                return Err("检查已取消".into());
-            }
-            return result;
+            result?;
         }
     }
 }

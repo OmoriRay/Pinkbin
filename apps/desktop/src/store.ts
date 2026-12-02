@@ -1,31 +1,18 @@
 import { create } from 'zustand';
-import type { Node, Scaffold, AdvisorResponse } from './types';
-
-export interface WalkItem {
-  node: Node;
-  scaffoldId: string | null;
-  advice?: AdvisorResponse;
-  status: 'pending' | 'advising' | 'ready' | 'done' | 'skipped';
-}
+import type { Node } from './types';
 
 export interface ChatTurn {
   id: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
-  // optional structured advice that goes with the turn
-  advice?: AdvisorResponse;
-  // optional scaffold suggestion the user can act on inline
-  scaffoldId?: string | null;
   pending?: boolean;
   failed?: boolean;
   requestStartedAt?: number;
   durationMs?: number;
+  overviewKey?: string;
 }
 
 export interface ChatSession {
-  // the node currently being discussed in the chat panel
-  node: Node | null;
-  scaffoldId: string | null;
   turns: ChatTurn[];
   busy: boolean;
 }
@@ -33,64 +20,42 @@ export interface ChatSession {
 interface AppState {
   root: Node | null;
   rootKey: string | null;
-  scaffolds: Scaffold[];
   selectedPath: string | null;
-  walkQueue: WalkItem[];
-  walkIndex: number;
-  walkThresholdGB: number;
-  reclaimedBytes: number;
   chat: ChatSession;
-  studioRequest: { scaffoldId: string; ts: number } | null;
 
   setRoot: (n: Node | null, key?: string) => void;
-  setScaffolds: (s: Scaffold[]) => void;
   selectPath: (p: string | null) => void;
-  setWalk: (q: WalkItem[]) => void;
-  advanceWalk: () => void;
-  patchWalkItem: (i: number, patch: Partial<WalkItem>) => void;
-  setThreshold: (gb: number) => void;
-  addReclaimed: (n: number) => void;
-
-  focusChatOn: (node: Node, scaffoldId: string | null) => void;
   pushChatTurn: (t: ChatTurn) => void;
   patchChatTurn: (id: string, patch: Partial<ChatTurn>) => void;
   setChatBusy: (b: boolean) => void;
   resetChat: () => void;
-  requestStudio: (scaffoldId: string) => void;
-  consumeStudio: () => void;
+  clearScan: () => void;
+}
+
+const chatKey = 'pinkbin.chat-session.v1';
+function restoreChat(): ChatSession {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(chatKey) || 'null');
+    if (Array.isArray(saved) && saved.every(turn =>
+      typeof turn?.id === 'string' && typeof turn.text === 'string'
+      && ['user', 'assistant', 'system'].includes(turn.role),
+    )) {
+      return { busy: false, turns: saved.map(turn => turn.pending
+        ? { ...turn, pending: false, failed: true, text: '刷新中断了这次 AI 请求，请重新发送。', requestStartedAt: undefined }
+        : turn) };
+    }
+  } catch { /* Missing or unreadable session data starts a new conversation. */ }
+  return { turns: [], busy: false };
 }
 
 export const useStore = create<AppState>((set) => ({
   root: null,
   rootKey: null,
-  scaffolds: [],
   selectedPath: null,
-  walkQueue: [],
-  walkIndex: 0,
-  walkThresholdGB: 1,
-  reclaimedBytes: 0,
-  chat: { node: null, scaffoldId: null, turns: [], busy: false },
-  studioRequest: null,
+  chat: restoreChat(),
 
   setRoot: (root, key) => set({ root, rootKey: root ? key ?? null : null }),
-  setScaffolds: (scaffolds) => set({ scaffolds }),
   selectPath: (selectedPath) => set({ selectedPath }),
-  setWalk: (walkQueue) => set({ walkQueue, walkIndex: 0 }),
-  advanceWalk: () => set((s) => ({ walkIndex: Math.min(s.walkIndex + 1, s.walkQueue.length) })),
-  patchWalkItem: (i, patch) =>
-    set((s) => {
-      const q = s.walkQueue.slice();
-      q[i] = { ...q[i], ...patch };
-      return { walkQueue: q };
-    }),
-  setThreshold: (walkThresholdGB) => set({ walkThresholdGB }),
-  addReclaimed: (n) => set((s) => ({ reclaimedBytes: s.reclaimedBytes + n })),
-
-  focusChatOn: (node, scaffoldId) =>
-    // Keep prior turns — the user wants ONE running conversation. We just
-    // update the "focused" node/scaffold so any inline scaffold chips line
-    // up with whatever was most recently dropped.
-    set((s) => ({ chat: { ...s.chat, node, scaffoldId } })),
   pushChatTurn: (t) => set((s) => ({ chat: { ...s.chat, turns: [...s.chat.turns, t] } })),
   patchChatTurn: (id, patch) =>
     set((s) => ({
@@ -100,24 +65,12 @@ export const useStore = create<AppState>((set) => ({
       },
     })),
   setChatBusy: (b) => set((s) => ({ chat: { ...s.chat, busy: b } })),
-  resetChat: () => set(() => ({ chat: { node: null, scaffoldId: null, turns: [], busy: false } })),
-  requestStudio: (scaffoldId) => set({ studioRequest: { scaffoldId, ts: Date.now() } }),
-  consumeStudio: () => set({ studioRequest: null }),
+  resetChat: () => set({ chat: { turns: [], busy: false } }),
+  clearScan: () => set({ root: null, rootKey: null, selectedPath: null }),
 }));
 
-export function buildWalkQueue(root: Node, thresholdBytes: number): { node: Node; scaffoldId: string | null }[] {
-  const out: { node: Node; scaffoldId: string | null }[] = [];
-  const visit = (n: Node, depth: number) => {
-    if (!n.is_dir) return;
-    if (n.size >= thresholdBytes && depth > 0) {
-      out.push({ node: n, scaffoldId: n.scaffold_id ?? null });
-      return;
-    }
-    if (depth < 4) {
-      for (const c of n.children) visit(c, depth + 1);
-    }
-  };
-  visit(root, 0);
-  out.sort((a, b) => b.node.size - a.node.size);
-  return out;
-}
+useStore.subscribe((state, previous) => {
+  if (state.chat.turns === previous.chat.turns) return;
+  try { sessionStorage.setItem(chatKey, JSON.stringify(state.chat.turns)); }
+  catch { console.warn('无法暂存对话，刷新后可能需要重新提问。'); }
+});

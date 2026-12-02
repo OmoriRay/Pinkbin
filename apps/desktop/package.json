@@ -1,22 +1,19 @@
 {
   "name": "pinkbin-desktop",
   "private": true,
-  "version": "0.11.7",
+  "version": "0.11.9",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "test:refresh": "node tests/frontend-refresh.cjs",
     "lint": "eslint src --ext .ts,.tsx"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.0",
     "@tauri-apps/plugin-dialog": "^2.0.0",
-    "@tauri-apps/plugin-fs": "^2.0.0",
-    "@tauri-apps/plugin-shell": "^2.0.0",
-    "clsx": "^2.1.1",
-    "d3-hierarchy": "^3.1.2",
     "lucide-react": "^0.577.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -26,7 +23,6 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.0",
-    "@types/d3-hierarchy": "^3.1.7",
     "@types/react": "^18.3.10",
     "@types/react-dom": "^18.3.0",
     "@typescript-eslint/eslint-plugin": "^8.8.1",

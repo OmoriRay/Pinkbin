@@ -1,6 +1,6 @@
 {
   "schema_version": 7,
-  "revision": "2026.10.30.7",
+  "revision": "2026.12.03.7",
   "license": "MIT",
   "templates": {
     "chromium_profile": [
@@ -1918,6 +1918,191 @@
         "https://bitbucket.org/chromiumembedded/cef/wiki/GeneralUsage"
       ],
       "maintenance": []
+    },
+    {
+      "id": "app-github-desktop",
+      "app": "GitHub Desktop",
+      "family": "electron",
+      "locations": [
+        {
+          "root": "roaming",
+          "path": "GitHub Desktop"
+        }
+      ],
+      "processes": [
+        "GitHubDesktop.exe"
+      ],
+      "min_age_days": 30,
+      "enabled": true,
+      "reviewed": true,
+      "exclude": [
+        "**/*.*",
+        "CachedData/**",
+        "Dawn*/**",
+        "*ShaderCache/**",
+        "GraphiteDawnCache/**",
+        "GPUPersistentCache/**"
+      ],
+      "markers_any": [
+        "IndexedDB/file__0.indexeddb.leveldb/CURRENT"
+      ],
+      "logs": false,
+      "maintenance": [],
+      "partitions": false,
+      "sources": [
+        "https://github.com/desktop/desktop/issues/16164",
+        "https://www.electronjs.org/docs/latest/api/app#appgetpathname",
+        "https://www.electronjs.org/docs/latest/api/session"
+      ],
+      "product_prefix": null
+    },
+    {
+      "id": "app-postman",
+      "app": "Postman",
+      "family": "electron",
+      "locations": [
+        {
+          "root": "roaming",
+          "path": "Postman"
+        }
+      ],
+      "processes": [
+        "Postman.exe"
+      ],
+      "min_age_days": 30,
+      "enabled": true,
+      "reviewed": true,
+      "exclude": [
+        "**/*.*",
+        "CachedData/**",
+        "Dawn*/**",
+        "*ShaderCache/**",
+        "GraphiteDawnCache/**",
+        "GPUPersistentCache/**"
+      ],
+      "markers_any": [
+        "Local State"
+      ],
+      "logs": false,
+      "maintenance": [],
+      "partitions": false,
+      "sources": [
+        "https://support.postman.com/hc/en-us/articles/4410785125271-How-to-remove-local-data",
+        "https://www.electronjs.org/docs/latest/api/app#appgetpathname",
+        "https://www.electronjs.org/docs/latest/api/session"
+      ],
+      "product_prefix": null
+    },
+    {
+      "id": "app-signal",
+      "app": "Signal Desktop",
+      "family": "electron",
+      "locations": [
+        {
+          "root": "roaming",
+          "path": "Signal"
+        }
+      ],
+      "processes": [
+        "Signal.exe"
+      ],
+      "min_age_days": 30,
+      "enabled": true,
+      "reviewed": true,
+      "exclude": [
+        "**/*.*",
+        "CachedData/**",
+        "Dawn*/**",
+        "*ShaderCache/**",
+        "GraphiteDawnCache/**",
+        "GPUPersistentCache/**"
+      ],
+      "markers_any": [
+        "sql/db.sqlite"
+      ],
+      "logs": false,
+      "maintenance": [],
+      "partitions": false,
+      "sources": [
+        "https://support.signal.org/hc/en-us/articles/360007059752-Backup-and-Restore-Messages",
+        "https://www.electronjs.org/docs/latest/api/app#appgetpathname",
+        "https://www.electronjs.org/docs/latest/api/session"
+      ],
+      "product_prefix": null
+    },
+    {
+      "id": "app-bitwarden",
+      "app": "Bitwarden",
+      "family": "electron",
+      "locations": [
+        {
+          "root": "roaming",
+          "path": "Bitwarden"
+        }
+      ],
+      "processes": [
+        "Bitwarden.exe"
+      ],
+      "min_age_days": 30,
+      "enabled": true,
+      "reviewed": true,
+      "exclude": [
+        "**/*.*",
+        "CachedData/**",
+        "Dawn*/**",
+        "*ShaderCache/**",
+        "GraphiteDawnCache/**",
+        "GPUPersistentCache/**"
+      ],
+      "markers_any": [
+        "data.json"
+      ],
+      "logs": false,
+      "maintenance": [],
+      "partitions": false,
+      "sources": [
+        "https://bitwarden.com/help/data-storage/",
+        "https://www.electronjs.org/docs/latest/api/app#appgetpathname",
+        "https://www.electronjs.org/docs/latest/api/session"
+      ],
+      "product_prefix": null
+    },
+    {
+      "id": "app-element",
+      "app": "Element Desktop",
+      "family": "electron",
+      "locations": [
+        {
+          "root": "roaming",
+          "path": "Element"
+        }
+      ],
+      "processes": [
+        "Element.exe"
+      ],
+      "min_age_days": 30,
+      "enabled": true,
+      "reviewed": true,
+      "exclude": [
+        "**/*.*",
+        "CachedData/**",
+        "Dawn*/**",
+        "*ShaderCache/**",
+        "GraphiteDawnCache/**",
+        "GPUPersistentCache/**"
+      ],
+      "markers_any": [
+        "Local State"
+      ],
+      "logs": false,
+      "maintenance": [],
+      "partitions": false,
+      "sources": [
+        "https://github.com/element-hq/element-web/blob/develop/apps/desktop/README.md#user-specified-configjson",
+        "https://www.electronjs.org/docs/latest/api/app#appgetpathname",
+        "https://www.electronjs.org/docs/latest/api/session"
+      ],
+      "product_prefix": null
     },
     {
       "id": "steam-web",

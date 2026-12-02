@@ -1,6 +1,6 @@
 # 清理规则库
 
-`cleanup-catalog-v7.json` 是本项目独立整理的 MIT 元数据规则，不是 Winapp2 导入文件。它覆盖 14 个常用缓存兼容项目、49 个应用配置、14 类特殊保留策略、6 个既有便携程序标记及 7 个便携应用配置和 3 个已安装更新副本配置。应用配置数不等于本机命中数量。
+`cleanup-catalog-v7.json` 是本项目独立整理的 MIT 元数据规则，不是 Winapp2 导入文件。它覆盖 14 个常用缓存兼容项目、54 个应用配置、14 类特殊保留策略、6 个既有便携程序标记及 7 个便携应用配置和 3 个已安装更新副本配置。应用配置数不等于本机命中数量。
 
 ## 位置与更新
 
@@ -66,3 +66,5 @@ v6 沿用 v5 HF 语义；v4/v5 仍可解析，但不会获得新更新副本授�
 来源：[OBS 日志与崩溃报告生成](https://github.com/obsproject/obs-studio/blob/master/frontend/obs-main.cpp)、[Stability Matrix 固定版本归档格式](https://github.com/LykosAI/StabilityMatrix/blob/87dced77c1980e73c467dfac67009a94a9aa3d90/StabilityMatrix.Avalonia/Logging/LogFileTarget.cs)、[Epic 日志说明](https://dev.epicgames.com/documentation/unreal-engine/logging-in-unreal-engine)。UE 的具体备份文件名及 Engine.ini 位置另以本机元数据核对，不读取日志或个人配置正文。
 
 v7 沿用 v6 更新安装副本和 v5 HF 策略；只加载 v7 外部文件，v1–v6 留给旧程序。新日志位置在标准快速复查与全盘发现后保存的路由中均可重读，位置从不授予删除资格。
+
+GitHub Desktop、Postman、Signal Desktop、Bitwarden 和 Element Desktop 仅检查各自默认 Roaming 根目录下的 Cache/Cache_Data、Code Cache 和 GPUCache 内文件名不带点的条目。每条规则要求目录中存在指定普通文件标记（仅检查元数据），并保留最近 30 天的文件。检测到相应桌面进程时跳过。外置规则可以延长保留期、增加排除项或关闭规则。软件根目录、标记和一手来源见各 profile。

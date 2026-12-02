@@ -6,7 +6,8 @@ import { formatBytes } from '../format';
 import './diskCleaner.css';
 import { onSharedScanInvalidated } from '../sharedScanEvents';
 import { groupRecommendations } from '../recommendationGroups';
-import { restoreRecommendedSelection, saveRecommendedSelection, selectedRecommendationTotals } from '../recommendedSelection';
+import { restoreRecommendedSelection, saveRecommendedSelection, selectedRecommendationTotals, restoreSelection, saveSelection } from '../recommendedSelection';
+const selectionKey = 'pinkbin.disk-selection.v1';
 type Stage = 'initial' | 'scanning' | 'preview' | 'executing' | 'error';
 interface Props { active: boolean; onBusy: (busy: boolean, executing: boolean) => void; registerCancel: (cancel: (() => void) | null) => void; onComplete: (result: CacheResult, driveIds: string[]) => void; recheckRequest?: { id: number; driveIds: string[] } | null }
 function fileDate(value: string | number | null) { if (value == null) return '日期未知'; const date = new Date(typeof value === 'number' ? value * 1000 : value); return Number.isNaN(date.getTime()) ? '日期未知' : date.toLocaleDateString('zh-CN'); }
@@ -30,6 +31,7 @@ export function DiskCleaner({ active, onBusy, registerCancel, onComplete, rechec
   const [selectedSoftware, setSelectedSoftware] = useState<Set<string>>(new Set());
   const handledRecheck = useRef(0);
   const trackingExecution = useRef(''); const settledExecution = useRef(''); const hydrated = useRef(false);
+  const currentDriveIds = useRef(driveIds); currentDriveIds.current = driveIds;
   const onCompleteRef = useRef(onComplete); onCompleteRef.current = onComplete;
   const onBusyRef = useRef(onBusy); onBusyRef.current = onBusy;
   const [executionKind, setExecutionKind] = useState<'manual' | 'recommended'>('manual');
@@ -51,6 +53,11 @@ export function DiskCleaner({ active, onBusy, registerCancel, onComplete, rechec
   const quickResult = plan?.scan_mode === 'quick';
   const displayBytes = quickExecuting ? (executionProgress?.deleted_bytes ?? 0) : quickResult || !chosen.length ? quickBytes : bytes;
   const busy = stage === 'scanning' || stage === 'executing';
+  useEffect(() => {
+    if (stage === 'preview' && plan && !saveSelection(selectionKey, plan.plan_id, selected)) {
+      setNotice('本次选择暂时无法保存，刷新后请重新确认。');
+    }
+  }, [plan, selected, stage]);
   const applyExecution = (job: DiskCleanupExecution) => {
     if (settledExecution.current === job.plan_id) return;
     setExecutionProgress(job); shouldPoll.current = false;
@@ -62,14 +69,14 @@ export function DiskCleaner({ active, onBusy, registerCancel, onComplete, rechec
     settledExecution.current = job.plan_id; trackingExecution.current = ''; operation.current = false; onBusyRef.current(false, false);
     setPlan(null); setSelected(new Set());
     if (job.status === 'completed' && job.result) {
-      setStage('initial'); onCompleteRef.current(job.result, job.drive_ids ?? [...driveIds]);
+      setStage('initial'); onCompleteRef.current(job.result, job.drive_ids ?? [...currentDriveIds.current]);
     } else { setStage('error'); setError(job.error || '便捷清理未能完成，请查看清理记录。'); }
   };
   const applySession = (session: DiskScanSession | null) => {
-    if (!session) {
+    if (!session || (startFailure.current && session.scan_id !== scanId.current)) {
       shouldPoll.current = false;
       if (operation.current || startFailure.current) {
-        operation.current = false; setCancelling(false); setStage('error');
+        operation.current = false; setCancelling(false); setStage('error'); setNotice('');
         setError(startFailure.current || '检查会话已结束，请重新检查。'); startFailure.current = '';
       }
       return;
@@ -83,7 +90,14 @@ export function DiskCleaner({ active, onBusy, registerCancel, onComplete, rechec
     shouldPoll.current = false;
     settledScan.current = session.scan_id; operation.current = false; setCancelling(false);
     if (session.status === 'completed' && session.preview) {
-      if (acceptedPlan.current !== session.preview.plan_id) { acceptedPlan.current = session.preview.plan_id; setPlan(session.preview); setSelectedSoftware(restoreRecommendedSelection(session.preview.plan_id, session.preview.recommended?.groups ?? [])); setSelected(new Set()); setStage('preview'); setError(''); setNotice(''); }
+      if (acceptedPlan.current !== session.preview.plan_id) {
+        const next = session.preview;
+        acceptedPlan.current = next.plan_id;
+        setPlan(next);
+        setSelectedSoftware(restoreRecommendedSelection(next.plan_id, next.recommended?.groups ?? []));
+        setSelected(restoreSelection(selectionKey, next.plan_id, next.groups.flatMap(group => group.entries.map(entry => entry.id))));
+        setStage('preview'); setError(''); setNotice('');
+      }
     } else if (session.status === 'cancelled') { setPlan(null); setStage('initial'); setNotice('检查已取消，没有更改任何文件。'); }
     else { setPlan(null); setError(session.error || '检查未能完成，请重试。'); setStage('error'); }
   };
@@ -92,31 +106,31 @@ export function DiskCleaner({ active, onBusy, registerCancel, onComplete, rechec
     shouldPoll.current = true;
     const epoch = ++generation.current;
     void listCleanupDrives().then(next => { if (alive.current && epoch === generation.current) { setDrives(next); if (!scanId.current) setDriveIds(new Set(next.map(drive => drive.id))); } }).catch(err => { if(alive.current) setError(String(err)); }).finally(() => { if(alive.current) setDriveLoading(false); });
-    let polling = false; let unlisten: (() => void) | undefined; let stopShared: (() => void) | undefined;
+    let detached = false; let polling = false; let unlisten: (() => void) | undefined; let stopShared: (() => void) | undefined;
     const refresh = async () => {
-      if (polling || !alive.current || starting.current || (!shouldPoll.current && !trackingExecution.current && hydrated.current)) return;
+      if (detached || polling || !alive.current || starting.current || (!shouldPoll.current && !trackingExecution.current && hydrated.current)) return;
       polling = true; const requestEpoch = generation.current;
       try {
         const execution = await getDiskCleanupExecution();
-        if (!alive.current || requestEpoch !== generation.current) return;
+        if (detached || !alive.current || requestEpoch !== generation.current) return;
         hydrated.current = true;
         if (execution && (execution.status === 'running' || trackingExecution.current === execution.plan_id || !settledExecution.current)) { applyExecution(execution); setRestoring(false); return; }
         if (!shouldPoll.current) return;
         const session = await getDiskCleanupScan();
-        if (alive.current && requestEpoch === generation.current) { applySession(session); setRestoring(false); }
+        if (!detached && alive.current && requestEpoch === generation.current) { applySession(session); setRestoring(false); }
       }
-      catch { if (alive.current && requestEpoch === generation.current) setNotice('暂时无法更新检查进度，正在自动重试…'); }
+      catch { if (!detached && alive.current && requestEpoch === generation.current) setNotice('暂时无法更新检查进度，正在自动重试…'); }
       finally { polling = false; }
     };
     refreshSession.current = refresh;
     void onSharedScanInvalidated(() => {
-      if (!alive.current || trackingExecution.current || starting.current || ignoredSession.current === scanId.current) return;
+      if (detached || !alive.current || trackingExecution.current || starting.current || ignoredSession.current === scanId.current) return;
       shouldPoll.current = true;
       void refresh();
-    }).then(stop => { if (alive.current) stopShared = stop; else stop(); });
-    void onDiskProgress(next => { if(alive.current && scanId.current === next.scan_id) setProgress(next); }).then(stop => { if(alive.current && epoch === generation.current) unlisten = stop; else stop(); }).catch(() => { /* 会话轮询仍会更新进度。 */ });
+    }).then(stop => { if (!detached) stopShared = stop; else stop(); }).catch(() => { /* 重新检查时会重新校验会话。 */ });
+    void onDiskProgress(next => { if(!detached && scanId.current === next.scan_id) setProgress(next); }).then(stop => { if(!detached) unlisten = stop; else stop(); }).catch(() => { /* 会话轮询仍会更新进度。 */ });
     void refresh(); const timer = window.setInterval(() => void refresh(), 1000);
-    return () => { alive.current = false; generation.current++; window.clearInterval(timer); unlisten?.(); stopShared?.(); refreshSession.current = async () => {}; };
+    return () => { detached = true; alive.current = false; window.clearInterval(timer); unlisten?.(); stopShared?.(); refreshSession.current = async () => {}; };
   }, []);
   useEffect(() => { if(active) { if(stage !== 'initial') container.current?.closest<HTMLElement>('.cc-dialog')?.focus(); container.current?.querySelector('.dc-body')?.scrollTo({top:0}); } }, [stage, active]);
   useEffect(() => { onBusy(busy, stage === 'executing'); }, [busy, stage, onBusy]);

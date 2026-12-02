@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Send, Trash2, ShieldCheck, ShieldAlert, ShieldX, X, MessageSquare, Sparkles, Folder, File, ImagePlus } from 'lucide-react';
+import { Send, X, MessageSquare, Sparkles, Folder, File, ImagePlus } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api } from '../api';
 import { isTauri } from '../env';
 import { useStore } from '../store';
 import { formatBytes } from '../format';
 import { freeChat, overviewChat } from '../advisorClient';
-import type { Node, AdvisorResponse } from '../types';
+import type { Node } from '../types';
 import { ReplyTiming } from './ReplyTiming';
 
 function errorText(error: unknown): string {
@@ -26,6 +25,27 @@ function findNodeByPath(root: Node | null, path: string): Node | null {
     if (f) return f;
   }
   return null;
+}
+
+function describeNode(node: Node) {
+  return {
+    path: node.path,
+    name: node.name,
+    size: formatBytes(node.size),
+    is_dir: node.is_dir,
+    file_count: node.file_count,
+    top_extensions: node.top_extensions.slice(0, 6),
+    sample_children: node.children.slice(0, 8).map(child => ({
+      name: child.name, size: formatBytes(child.size), is_dir: child.is_dir,
+    })),
+  };
+}
+
+interface DroppedFile {
+  path: string;
+  name: string;
+  scanPath?: string;
+  snapshot?: ReturnType<typeof describeNode>;
 }
 
 function buildOverviewSummary(root: Node) {
@@ -64,10 +84,9 @@ export function ChatPanel() {
   const patchTurn = useStore((s) => s.patchChatTurn);
   const setBusy = useStore((s) => s.setChatBusy);
   const resetChat = useStore((s) => s.resetChat);
-  const addReclaimed = useStore((s) => s.addReclaimed);
 
   const [input, setInput] = useState('');
-  const [pendingDrops, setPendingDrops] = useState<{ path: string; name: string }[]>([]);
+  const [pendingDrops, setPendingDrops] = useState<DroppedFile[]>([]);
   const [pendingImages, setPendingImages] = useState<{ id: string; name: string; dataUrl: string; mimeType: string }[]>([]);
   const [dropping, setDropping] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -76,14 +95,12 @@ export function ChatPanel() {
   const overviewKeys = useRef(new Map<string, number>());
   const requestInFlight = useRef(false);
 
-  const node = chat.node;
-
   // Wait for an ongoing conversation request, then summarize each scan once.
   useEffect(() => {
     if (!root || chat.busy || requestInFlight.current) return;
     if (rootKey) {
       const keys = overviewKeys.current;
-      if (keys.has(rootKey)) return;
+      if (keys.has(rootKey) || chat.turns.some(turn => turn.overviewKey === rootKey)) return;
       const now = Date.now();
       // Remember identities only, never another copy of a tree or AI response.
       // Old identities cannot be returned by the backend after its 15-minute TTL.
@@ -94,18 +111,15 @@ export function ChatPanel() {
       if (overviewFiredFor.current.has(root)) return;
       overviewFiredFor.current.add(root);
     }
-    void runOverview(root);
+    void runOverview(root, rootKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, rootKey, chat.busy]);
-
-  // No more auto-advice on node change — the user runs ONE conversation,
-  // dropped items become pending pills until they send.
 
   useEffect(() => {
     scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: 'smooth' });
   }, [chat.turns.length, chat.busy]);
 
-  const runOverview = async (r: Node) => {
+  const runOverview = async (r: Node, key: string | null) => {
     if (requestInFlight.current) return;
     requestInFlight.current = true;
     const requestStartedAt = performance.now();
@@ -117,6 +131,7 @@ export function ChatPanel() {
       text: `已扫描 ${r.path}（${formatBytes(r.size)}，${r.file_count.toLocaleString()} 个文件），正在生成总览…`,
       pending: true,
       requestStartedAt,
+      overviewKey: key ?? undefined,
     });
     try {
       const summary = buildOverviewSummary(r);
@@ -156,19 +171,14 @@ export function ChatPanel() {
     pushTurn({ id: turnId, role: 'assistant', text: '等待回复…', pending: true, requestStartedAt });
 
     try {
-      const targets = drops.length > 0 && root
-        ? drops.map((d) => findNodeByPath(root, d.path)).filter(Boolean) as Node[]
-        : node ? [node] : [];
-
-      const ctx = targets.map((t) => ({
-        path: t.path,
-        name: t.name,
-        size: formatBytes(t.size),
-        is_dir: t.is_dir,
-        file_count: t.file_count,
-        top_extensions: (t.top_extensions ?? []).slice(0, 6),
-        sample_children: (t.children ?? []).slice(0, 8).map((c) => ({ name: c.name, size: formatBytes(c.size), is_dir: c.is_dir })),
-      }));
+      const ctx = drops.map(drop => {
+        const current = findNodeByPath(root, drop.path);
+        if (current) return { ...describeNode(current), source: '当前扫描快照' };
+        if (drop.snapshot) {
+          return { ...drop.snapshot, source: '拖入时的旧扫描快照，当前扫描未核对', scan_path: drop.scanPath };
+        }
+        return { path: drop.path, name: drop.name, source: '用户拖入的路径，未核对文件状态' };
+      });
       const recentConversation = chat.turns
         .filter((turn) => (turn.role === 'user' || turn.role === 'assistant') && !turn.pending && !turn.failed)
         .slice(-6)
@@ -247,24 +257,9 @@ export function ChatPanel() {
     const path = e.dataTransfer.getData('application/x-pinkbin-path');
     const name = e.dataTransfer.getData('application/x-pinkbin-name') || path.split(/[\\/]/).pop() || path;
     if (!path) return;
-    // Just stage a pending pill — do NOT reset the conversation or refocus the
-    // chat node. The user keeps one continuous conversation and asks across
-    // multiple dropped items.
-    setPendingDrops((prev) => (prev.find((p) => p.path === path) ? prev : [...prev, { path, name }]));
-  };
-
-  const deletingPaths = useRef(new Set<string>());
-  const deleteNode = async (target: Node, reason: string) => {
-    if (deletingPaths.current.has(target.path)) return;
-    deletingPaths.current.add(target.path);
-    try {
-      await api.execute({ action: 'delete', paths: [target.path], reason }, false);
-      addReclaimed(target.size);
-      pushTurn({ id: uid(), role: 'system', text: `已直接删除 ${target.path} · 文件大小 ${formatBytes(target.size)}` });
-    } catch (e) {
-      deletingPaths.current.delete(target.path);
-      pushTurn({ id: uid(), role: 'system', text: `删除失败：${errorText(e)}` });
-    }
+    const node = findNodeByPath(root, path);
+    const attachment = { path, name, scanPath: root?.path, snapshot: node ? describeNode(node) : undefined };
+    setPendingDrops(prev => prev.some(drop => drop.path === path) ? prev : [...prev, attachment]);
   };
 
   const empty = chat.turns.length === 0;
@@ -306,20 +301,12 @@ export function ChatPanel() {
         )}
         {chat.turns.map((t) => (
           <div key={t.id} className={'chat-turn ' + t.role + (t.pending ? ' pending' : '')}>
-            {t.role === 'assistant' && t.advice && <AdviceCard advice={t.advice} />}
             <div className="chat-bubble">
               {t.role === 'assistant'
                 ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{t.text}</ReactMarkdown>
                 : t.text}
             </div>
             {t.role === 'assistant' && <ReplyTiming turn={t} />}
-            {t.role === 'assistant' && t.advice?.safe_to_delete && t.advice.risk === 'low' && ['recycle', 'delete'].includes(t.advice.action) && !t.advice.needs_inspection && node && (
-              <div className="chat-actions">
-                <button className="primary" onClick={() => deleteNode(node, t.advice?.reasoning ?? 'AI suggested')}>
-                  <Trash2 size={13} /> 直接删除 {formatBytes(node.size)}
-                </button>
-              </div>
-            )}
           </div>
         ))}
       </div>
@@ -329,7 +316,7 @@ export function ChatPanel() {
           <div className="chat-pills">
             {pendingDrops.map((d) => (
               <span key={d.path} className="chat-pill" title={d.path}>
-                {d.path.endsWith(d.name) && d.path !== d.name ? <Folder size={11} /> : <File size={11} />}
+                {d.snapshot?.is_dir ? <Folder size={11} /> : <File size={11} />}
                 {d.name}
                 <button onClick={() => setPendingDrops((prev) => prev.filter((p) => p.path !== d.path))}><X size={11} /></button>
               </span>
@@ -400,18 +387,3 @@ export function ChatPanel() {
     </div>
   );
 }
-
-function AdviceCard({ advice }: { advice: AdvisorResponse }) {
-  const Icon = advice.risk === 'low' ? ShieldCheck : advice.risk === 'medium' ? ShieldAlert : ShieldX;
-  const color = advice.risk === 'low' ? '#5fcf95' : advice.risk === 'medium' ? '#ffb37a' : '#ff5d7a';
-  return (
-    <div className="advice-pill" style={{ borderColor: color }}>
-      <Icon size={14} style={{ color }} />
-      <strong>{advice.category}</strong>
-      <span className="badge">{advice.action}</span>
-      <span className="muted">风险 {advice.risk}</span>
-      {advice.needs_inspection && <span className="badge">需要再看看</span>}
-    </div>
-  );
-}
-

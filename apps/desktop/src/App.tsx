@@ -3,6 +3,7 @@ import { Brush, Folder, RefreshCw, ScanLine, Settings as SettingsIcon } from 'lu
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from './env';
 import { useStore } from './store';
+import { saveTreeExpansion } from './treeViewState';
 import { TreeView } from './components/TreeView';
 import { ChatPanel } from './components/ChatPanel';
 import { Settings } from './components/Settings';
@@ -16,6 +17,7 @@ import { loadAppInfo, type AppInfoState } from './appInfo';
 import { useScanSession, type ScanDiag } from './useScanSession';
 import { getDiskCleanupScan } from './diskCleanerApi';
 import { getCacheCleanupScan } from './cacheCleanerApi';
+import { loadCleanupView, saveCleanupView } from './cleanupViewState';
 
 const DEFAULT_LEFT = 620;
 const MIN_LEFT = 320;
@@ -23,12 +25,17 @@ const MIN_CENTER = 360;
 
 export default function App() {
   const root = useStore((s) => s.root);
+  const rootKey = useStore((s) => s.rootKey);
   const selectedPath = useStore((s) => s.selectedPath);
   const select = useStore((s) => s.selectPath);
 
   const { pickedPath, setPickedPath, scanning, restoring, scanProgress, err, diag, scan } = useScanSession();
+  useEffect(() => {
+    if (!root && !restoring) saveTreeExpansion(null);
+  }, [root, restoring]);
   const [showSettings, setShowSettings] = useState(false);
-  const [showCacheCleaner, setShowCacheCleaner] = useState(false);
+  const [showCacheCleaner, setShowCacheCleaner] = useState(() => loadCleanupView()?.open ?? false);
+  useEffect(() => { saveCleanupView({ open: showCacheCleaner }); }, [showCacheCleaner]);
   const [advisorTag, setAdvisorTag] = useState<{ provider: string } | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfoState>({ status: 'loading' });
   const refreshAdvisorTag = () => {
@@ -123,7 +130,7 @@ export default function App() {
 
       <main style={{ gridTemplateColumns: `clamp(${MIN_LEFT}px, ${leftWidth}px, calc(100% - ${MIN_CENTER + 4}px)) 4px minmax(0, 1fr)` }}>
         <aside className="left">
-          {root ? <TreeView root={root} selectedPath={selectedPath} onSelect={select} /> : <EmptyLeft />}
+          {root ? <TreeView key={rootKey} rootKey={rootKey} root={root} selectedPath={selectedPath} onSelect={select} /> : <EmptyLeft />}
         </aside>
 
         <Splitter onDrag={dragLeft} onDoubleClick={() => setLeftWidth(DEFAULT_LEFT)} />

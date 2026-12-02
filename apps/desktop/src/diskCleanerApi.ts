@@ -26,7 +26,6 @@ function saveDemoSession(value: DemoSession | null) {
 let demoSession: DemoSession | null = isTauri ? null : readDemoSession();
 const GiB = 1024 ** 3;
 const wait = (ms = 300) => new Promise<void>(resolve => setTimeout(resolve, ms));
-const cancelled = new Set<string>();
 const listeners = new Set<(progress: DiskProgress) => void>();
 let demoPlan: DiskPlan | null = null;
 const recycled = new Set<string>();
@@ -41,7 +40,7 @@ export async function onDiskProgress(callback: (progress: DiskProgress) => void)
 export async function cancelDiskCleanupScan(scanId: string): Promise<boolean> {
   if (isTauri) return invoke('cancel_disk_cleanup_scan', { scanId });
   if (demoSession?.session.scan_id === scanId && demoSession.session.status === 'running') saveDemoSession({ ...demoSession, session: { ...demoSession.session, status: 'cancelled', preview: null } });
-  cancelled.add(scanId); return true;
+  return true;
 }
 export async function startDiskCleanupScan(driveIds: string[], scanId: string, force = false, mode: DiskScanMode = 'full'): Promise<DiskScanSession> {
   if (isTauri) return invoke('start_disk_cleanup_scan', { driveIds, scanId, force, mode });
@@ -72,31 +71,17 @@ export async function getDiskCleanupScan(): Promise<DiskScanSession | null> {
     const shared = current.request ? pollDemoInventory(current.request) : null;
     const step = shared ? Math.floor(shared.fraction * 12) : Math.min(12, Math.floor((Date.now() - current.startedAt) / (current.session.scan_mode === 'quick' ? 75 : 400)));
     const progress: DiskProgress = { scan_id: current.session.scan_id, drive_id: current.session.drive_ids[Math.min(current.session.drive_ids.length - 1, Math.floor(step / 6))], scanned_files: step * 2351, scanned_bytes: step * 3.7 * GiB, scanned_directories: step * 173, denied_directories: 2, protected_directories: 8, linked_entries: 0 };
-    const preview = step === 12 ? await createDemoPlan(current.session.drive_ids, current.session.scan_id, true, current.session.scan_mode ?? 'full') : null;
+    const preview = step === 12 ? createDemoPlan(current.session.drive_ids, current.session.scan_id, progress, current.session.scan_mode ?? 'full') : null;
     if (preview && shared) { preview.shared_reused = current.request?.reused; preview.created_at = new Date(shared.at).toISOString(); }
-    // 异步生成结果期间可能收到显式取消；不覆盖更新后的会话。
-    if (demoSession !== current) return demoSession?.session ?? null;
     saveDemoSession({ ...current, session: { ...current.session, progress, preview, status: preview ? 'completed' : 'running' } });
     listeners.forEach(fn => fn(progress));
   }
   if (demoSession?.session.preview) demoPlan = demoSession.session.preview;
   return demoSession?.session ?? null;
 }
-export async function previewDiskCleanup(driveIds: string[], scanId: string): Promise<DiskPlan> {
-  if (isTauri) return invoke('preview_disk_cleanup', { driveIds, scanId });
-  return createDemoPlan(driveIds, scanId);
-}
-async function createDemoPlan(driveIds: string[], scanId: string, immediate = false, mode: DiskScanMode = 'full'): Promise<DiskPlan> {
-  let progress: DiskProgress = { scan_id: scanId, drive_id: driveIds[0], scanned_files: 0, scanned_bytes: 0, scanned_directories: 0, denied_directories: 0, protected_directories: 0, linked_entries: 0 };
-  for (let step = 1; step <= 12; step++) {
-    if (!immediate) await wait(180);
-    if (cancelled.has(scanId)) break;
-    progress = { ...progress, drive_id: driveIds[Math.min(driveIds.length - 1, Math.floor((step - 1) / 6))], scanned_files: step * 2351, scanned_bytes: step * 3.7 * GiB, scanned_directories: step * 173, denied_directories: 2, protected_directories: 8 };
-    listeners.forEach(fn => fn(progress));
-  }
-  const wasCancelled = cancelled.delete(scanId);
+function createDemoPlan(driveIds: string[], scanId: string, progress: DiskProgress, mode: DiskScanMode): DiskPlan {
   const definitions = [['temp', '旧临时文件', '临时文件也可能仍有用途，请先确认文件位置。', 'tmp', 72], ['crash', '旧故障记录', '排查软件故障时可能需要这些诊断资料。', 'dmp', 3], ['logs', '旧日志文件', '清理后无法再查看这些旧运行记录。', 'log', 8], ['installers', '较旧安装介质', '可能是需要保留的安装包，确认已安装且不再需要后再选择。', 'msi', 6], ['large', '大文件', '大文件不等于垃圾，可能是照片、视频或工作资料，请逐个判断。', 'mp4', 4]] as const;
-  const groups: DiskGroup[] = wasCancelled || mode === 'quick' ? [] : definitions.map(([id, title, description, extension, count]) => {
+  const groups: DiskGroup[] = mode === 'quick' ? [] : definitions.map(([id, title, description, extension, count]) => {
     const entries = Array.from({length: count}, (_, index) => {
       const drive = driveIds[index % driveIds.length];
       return { id: `${drive}${id}-${index}`, category: id, title: id === 'large' ? `旅行视频-${index + 1}.${extension}` : `${id === 'installers' ? '软件安装包' : 'example'}-${String(index + 1).padStart(3,'0')}.${extension}`, risk: 'review', size: id === 'large' ? (index + 1) * 1.3 * GiB : (index + 1) * 1024 * 1024, path: `${drive}${id === 'large' ? 'Videos\\旅行记录' : id === 'installers' ? 'Downloads' : '旧软件\\残留文件'}\\${id}-${index + 1}.${extension}`, modified: '2026-06-12T10:30:00Z', default_selected: false };
@@ -109,18 +94,18 @@ async function createDemoPlan(driveIds: string[], scanId: string, immediate = fa
     for (const entry of data?.locations ?? []) if (typeof entry.drive_id === 'string') knownDrives.add(entry.drive_id);
   } catch { /* Preview-only metadata. */ }
   const coveredDrives = mode === 'quick' ? driveIds.filter(id => knownDrives.has(id)) : driveIds;
-  const groupsForQuick = wasCancelled ? [] : [
+  const groupsForQuick = [
     ...(coveredDrives.includes('C:\\') ? [{ category: 'application_cache' as const, title: '浏览器缓存', file_count: 128, bytes: 96 * 1024 ** 2 }, { category: 'application_cache' as const, title: '应用界面缓存', file_count: 64, bytes: 32 * 1024 ** 2 }, { category: 'diagnostics' as const, title: '旧崩溃转储', file_count: 12, bytes: 16 * 1024 ** 2 }, { category: 'diagnostics' as const, title: '旧 Windows 错误报告', file_count: 20, bytes: 64 * 1024 ** 2 }, { category: 'application_cache' as const, title: 'Epic 启动器网页缓存', file_count: 210, bytes: 128 * 1024 ** 2 }, { category: 'build_cache' as const, title: 'JetBrains 旧索引缓存', file_count: 120, bytes: 64 * 1024 ** 2 }, { category: 'application_cache' as const, title: '更多浏览器缓存', file_count: 44, bytes: 96 * 1024 ** 2 }].map((group,index) => ({...group, id: "demo-c-" + index})) : []),
     ...(coveredDrives.includes('D:\\') ? [{ category: 'temporary' as const, title: '过期临时文件', file_count: 35, bytes: 64 * 1024 ** 2 }, { category: 'build_cache' as const, title: 'Python 编译缓存', file_count: 120, bytes: 32 * 1024 ** 2 }, { category: 'application_cache' as const, title: '便携编辑器缓存', file_count: 18, bytes: 96 * 1024 ** 2 }, { category: 'build_cache' as const, title: '旧 NuGet 下载缓存', file_count: 55, bytes: 64 * 1024 ** 2 }, { category: 'build_cache' as const, title: '旧 Rust 增量编译缓存', file_count: 64, bytes: 256 * 1024 ** 2 }, { category: 'application_cache' as const, title: '独立浏览器缓存', file_count: 655, bytes: 128 * 1024 ** 2 }].map((group,index) => ({...group, id: "demo-d-" + index})) : []),
   ].filter(group => !demoDeletedGroups.has(group.id));
   const recommended: RecommendedCleanup = { groups: groupsForQuick, file_count: groupsForQuick.reduce((n,g)=>n+g.file_count,0), bytes: groupsForQuick.reduce((n,g)=>n+g.bytes,0), blocked_apps: [], limited: false, warning: null };
-  demoPlan = { scan_mode: mode, plan_id: wasCancelled ? '' : `disk-demo-${Date.now()}`, scan_id: scanId, created_at: new Date().toISOString(), recommended, groups,
+  demoPlan = { scan_mode: mode, plan_id: `disk-demo-${Date.now()}`, scan_id: scanId, created_at: new Date().toISOString(), recommended, groups,
     overview: mode === 'quick' ? [] : driveIds.flatMap(drive => [{path: `${drive}应用与资料`, title: `${drive}应用与资料`, file_count: 1200, bytes: 125 * GiB}, {path: `${drive}$RECYCLE.BIN`, title: `${drive} 回收站`, file_count: 300, bytes: 52 * GiB}]),
-    unclassified_caches: mode === 'quick' ? [] : [{path: `${driveIds[0]}待核实缓存目录`, title: '待核实缓存目录', file_count: 45, bytes: 384 * 1024 ** 2}], overview_limited: false, stats: { ...progress, cancelled: wasCancelled, limited: false }, warnings: [] };
+    unclassified_caches: mode === 'quick' ? [] : [{path: `${driveIds[0]}待核实缓存目录`, title: '待核实缓存目录', file_count: 45, bytes: 384 * 1024 ** 2}], overview_limited: false, stats: { ...progress, cancelled: false, limited: false }, warnings: [] };
   if (mode === 'quick') {
     demoPlan.stats = { ...demoPlan.stats, scanned_files: recommended.file_count + (coveredDrives.length ? 12 : 0), scanned_bytes: recommended.bytes, scanned_directories: coveredDrives.length * 8 };
     demoPlan.shared_reused = false;
-  } else if (!wasCancelled) {
+  } else {
     const locations = [...new Set([...knownDrives, ...driveIds])].map(drive => ({drive_id: drive, path: `${drive}Programs\\MockApp\\Cache`}));
     localStorage.setItem('pinkbin.demo.known-cleanup-locations.v1', JSON.stringify({version:1,locations}));
   }

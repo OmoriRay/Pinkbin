@@ -18,6 +18,7 @@ fn main() {
             path.display()
         );
     }
+    println!("cargo:rerun-if-changed=../../../scaffolds");
     println!("cargo:rerun-if-changed=src");
     let build_date = chrono::Utc::now()
         .with_timezone(&chrono::FixedOffset::east_opt(8 * 60 * 60).unwrap())

@@ -21,8 +21,6 @@ serde_json.workspace = true
 [dependencies]
 tauri                = { version = "2", features = [] }
 tauri-plugin-dialog  = "2"
-tauri-plugin-fs      = "2"
-tauri-plugin-shell   = "2"
 tauri-plugin-window-state = "2"
 
 serde.workspace              = true
@@ -32,20 +30,15 @@ anyhow.workspace             = true
 chrono.workspace             = true
 tracing.workspace            = true
 tracing-subscriber.workspace = true
-jwalk.workspace              = true
 globset.workspace            = true
 reqwest.workspace            = true
 include_dir.workspace        = true
 dirs.workspace               = true
-trash.workspace              = true
 sha1                         = "0.10"
 base64                       = "0.22"
 
 pinkbin-scanner          = { path = "../../../crates/scanner" }
 pinkbin-scaffold         = { path = "../../../crates/scaffold" }
-pinkbin-executor         = { path = "../../../crates/executor" }
-pinkbin-advisor          = { path = "../../../crates/advisor" }
-pinkbin-steam-inspector  = { path = "../../../crates/steam-inspector" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
@@ -54,3 +47,4 @@ windows-core = "0.61"
 
 [dev-dependencies]
 tempfile.workspace = true
+trash.workspace = true

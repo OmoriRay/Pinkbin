@@ -95,7 +95,7 @@ const demoRules: CacheRule[] = [
 ];
 
 let demoPlan: CachePlan | null = null;
-let demoRecycled = new Set<string>();
+const demoRecycled = new Set<string>();
 const demoHistory: CleanupHistoryRecord[] = [];
 export function addDemoCleanupHistory(record: CleanupHistoryRecord) { demoHistory.unshift(record); }
 const delay = () => new Promise<void>((resolve) => window.setTimeout(resolve, 650));
@@ -109,10 +109,10 @@ function saveDemoSession(value: DemoCacheSession | null) {
   demoSession = value;
   try { if (value) sessionStorage.setItem(demoSessionKey, JSON.stringify(value)); else sessionStorage.removeItem(demoSessionKey); } catch { /* 演示存储不可用时保留当前页面会话。 */ }
 }
-export async function startCacheCleanupScan(): Promise<CacheScanSession> {
-  if (isTauri) return invoke('start_cache_cleanup_scan');
+export async function startCacheCleanupScan(scanId: string): Promise<CacheScanSession> {
+  if (isTauri) return invoke('start_cache_cleanup_scan', { scanId });
   if (demoSession?.session.status === 'running') return (await getCacheCleanupScan())!;
-  const session: CacheScanSession = { scan_id: crypto.randomUUID(), status: 'running', preview: null, error: null };
+  const session: CacheScanSession = { scan_id: scanId, status: 'running', preview: null, error: null };
   saveDemoSession({ session, startedAt: Date.now() });
   return session;
 }
@@ -130,11 +130,6 @@ export async function getCacheCleanupScan(): Promise<CacheScanSession | null> {
   return demoSession!.session;
 }
 
-export async function previewCacheCleanup(): Promise<CachePlan> {
-  if (isTauri) return invoke<CachePlan>('preview_cache_cleanup');
-  await delay();
-  return createDemoPlan();
-}
 function createDemoPlan(): CachePlan {
   demoPlan = {
     plan_id: `demo-${Date.now()}`,

@@ -620,77 +620,194 @@ pub(super) fn routes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn diagnostics_full_standard_and_saved_routes_agree_and_respect_processes() {
+    fn assert_rule_fixture<P: AsRef<Path>>(
+        process: &str,
+        recommended: &[P],
+        kept: &[P],
+        recent: &[(P, u64)],
+    ) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("Drive");
-        let local = root.join("Local");
-        let roaming = root.join("Roaming");
-        let obs = roaming.join("obs-studio");
-        let stability = roaming.join("StabilityMatrix");
-        let unreal = local.join("CrashReportClient");
-        let candidates = [
-            obs.join("logs/2020-01-01 00-00-00.txt"),
-            obs.join("crashes/Crash 2020-01-01 00-00-00.txt"),
-            stability.join("Logs/app.2020-01-01 00_00_00.log"),
-            unreal.join("Saved/Logs/CrashReportClient-backup-2020.01.01-00.00.00.log"),
-        ];
-        for p in &candidates {
-            old_file(p);
+        let drive = tmp.path().join("Drive");
+        for relative in recommended.iter().chain(kept) {
+            old_file(&drive.join(relative));
         }
-        for p in [
-            obs.join("global.ini"),
-            obs.join("logs/2025-01-01 00-00-00.txt"),
-            obs.join("crashes/Crash 2025-01-01 00-00-00.txt"),
-            obs.join("basic/scenes/keep.txt"),
-            stability.join("global.json"),
-            stability.join("Logs/app.log"),
-            stability.join("user-secrets.data"),
-            unreal.join("Saved/Logs/CrashReportClient.log"),
-            unreal.join("Saved/Config/WindowsEditor/Engine.ini"),
-        ] {
-            old_file(&p);
+        for (relative, days) in recent {
+            file_aged(&drive.join(relative), *days);
         }
+        let expected: BTreeSet<_> = recommended.iter().map(|path| drive.join(path)).collect();
         let context = crate::full_cleanup_rules::Context {
-            local: Some(local),
-            roaming: Some(roaming),
+            local: Some(drive.join("Local")),
+            roaming: Some(drive.join("Roaming")),
             ..Default::default()
         };
-        let roots = vec![root.clone()];
-        let indexed = vec![("fixture".into(), root.clone())];
-        let scan = |routes: Option<&Routes>, running| {
-            scan_roots_routed(
+        let roots = [drive.clone()];
+        let indexed = [("fixture".into(), drive)];
+        let cancel = AtomicBool::new(false);
+        let scan = |routes: Option<&Routes>, running: bool| {
+            let (snapshot, preview) = scan_roots_routed(
                 &indexed,
-                "diagnostics",
-                &AtomicBool::new(false),
+                "rule-fixture",
+                &cancel,
                 Limits::default(),
                 &context,
-                |_| Ok(running),
+                |name| Ok(running && name.eq_ignore_ascii_case(process)),
                 |_, _| {},
                 None,
                 routes,
-            )
-        };
-        let paths = |snapshot: Option<Snapshot>| {
-            snapshot
+            );
+            let paths: BTreeSet<_> = snapshot
                 .unwrap()
                 .recommended
                 .unwrap_or_default()
                 .into_iter()
                 .map(|c| c.path)
-                .collect::<BTreeSet<_>>()
+                .collect();
+            (paths, preview.learned_locations)
         };
-        let (full, preview) = scan(None, false);
-        let full = paths(full);
-        assert_eq!(full, BTreeSet::from(candidates));
-        let standard = Routes::new(seed(&context, &roots), &roots);
-        assert_eq!(paths(scan(Some(&standard), false).0), full);
+
+        let (full, learned) = scan(None, false);
+        assert_eq!(full, expected, "{process}: full walk");
+        assert!(
+            scan(None, true).0.is_empty(),
+            "{process}: full walk while running"
+        );
         let store = tmp.path().join(FILE_NAME);
-        save_at(&store, &preview.learned_locations, &AtomicBool::new(false)).unwrap();
-        let restored = Routes::new(load_at(&store).unwrap(), &roots);
-        assert_eq!(paths(scan(Some(&restored), false).0), full);
-        assert!(paths(scan(Some(&restored), true).0).is_empty());
+        save_at(&store, &learned, &cancel).unwrap();
+        for hints in [seed(&context, &roots), load_at(&store).unwrap()] {
+            let routes = Routes::new(hints, &roots);
+            assert_eq!(
+                scan(Some(&routes), false).0,
+                expected,
+                "{process}: quick rescan"
+            );
+            assert!(
+                scan(Some(&routes), true).0.is_empty(),
+                "{process}: quick rescan while running"
+            );
+        }
     }
+
+    #[test]
+    fn obs_logs_rule_fixture() {
+        assert_rule_fixture(
+            "obs64.exe",
+            &[
+                "Roaming/obs-studio/logs/2020-01-01 00-00-00.txt",
+                "Roaming/obs-studio/crashes/Crash 2020-01-01 00-00-00.txt",
+            ],
+            &[
+                "Roaming/obs-studio/global.ini",
+                "Roaming/obs-studio/logs/2025-01-01 00-00-00.txt",
+                "Roaming/obs-studio/crashes/Crash 2025-01-01 00-00-00.txt",
+                "Roaming/obs-studio/basic/scenes/keep.txt",
+            ],
+            &[],
+        );
+    }
+
+    #[test]
+    fn stability_matrix_logs_rule_fixture() {
+        assert_rule_fixture(
+            "StabilityMatrix.exe",
+            &["Roaming/StabilityMatrix/Logs/app.2020-01-01 00_00_00.log"],
+            &[
+                "Roaming/StabilityMatrix/global.json",
+                "Roaming/StabilityMatrix/Logs/app.log",
+                "Roaming/StabilityMatrix/user-secrets.data",
+            ],
+            &[],
+        );
+    }
+
+    #[test]
+    fn unreal_crash_report_logs_rule_fixture() {
+        assert_rule_fixture("CrashReportClient.exe", &[
+            "Local/CrashReportClient/Saved/Logs/CrashReportClient-backup-2020.01.01-00.00.00.log",
+        ], &[
+            "Local/CrashReportClient/Saved/Logs/CrashReportClient.log",
+            "Local/CrashReportClient/Saved/Config/WindowsEditor/Engine.ini",
+        ], &[]);
+    }
+
+    #[test]
+    fn desktop_electron_cache_rule_fixtures() {
+        for (folder, process, marker, user_file) in [
+            (
+                "GitHub Desktop",
+                "GitHubDesktop.exe",
+                "IndexedDB/file__0.indexeddb.leveldb/CURRENT",
+                "repositories.json",
+            ),
+            (
+                "Postman",
+                "Postman.exe",
+                "Local State",
+                "backup/collections.json",
+            ),
+            (
+                "Signal",
+                "Signal.exe",
+                "sql/db.sqlite",
+                "attachments.noindex/message-attachment",
+            ),
+            (
+                "Bitwarden",
+                "Bitwarden.exe",
+                "data.json",
+                "attachments/vault-item",
+            ),
+            (
+                "Element",
+                "Element.exe",
+                "Local State",
+                "IndexedDB/matrix-js-sdk/000003.ldb",
+            ),
+        ] {
+            let root = Path::new("Roaming").join(folder);
+            let recommended = [
+                "Cache/Cache_Data/f_000001",
+                "Code Cache/js/entry_0",
+                "GPUCache/data_1",
+            ]
+            .map(|file| root.join(file));
+            let mut kept = [
+                user_file,
+                "config.json",
+                "accounts/profile.json",
+                "Local Storage/leveldb/000003.ldb",
+                "Network/Cookies",
+                "chat.sqlite",
+                "GPUCache/private.db",
+                "GPUCache/setup.exe",
+                "Cache/Cache_Data/model.gguf",
+                "Code Cache/js/settings.json",
+                "Cache/notes.txt",
+                "CachedData/project.bin",
+                "ShaderCache/data_1",
+                "Partitions/work/GPUCache/data_1",
+                "Service Worker/CacheStorage/offline",
+                "downloads/setup.exe",
+                "models/model.gguf",
+            ]
+            .map(|file| root.join(file))
+            .to_vec();
+            kept.push(Path::new("elsewhere").join(folder).join(marker));
+            kept.push(Path::new("elsewhere").join(folder).join("GPUCache/data_1"));
+            // A populated cache at the right path is insufficient until its own marker exists.
+            let mut unmarked = kept.clone();
+            unmarked.extend_from_slice(&recommended);
+            assert_rule_fixture(process, &[], &unmarked, &[]);
+
+            kept.push(root.join(marker));
+            assert_rule_fixture(
+                process,
+                &recommended,
+                &kept,
+                &[(root.join("GPUCache/data_2"), 29)],
+            );
+        }
+    }
+
     #[test]
     fn updater_and_steam_routes_match_full_walk_and_reload() {
         let tmp = tempfile::tempdir().unwrap();
@@ -972,6 +1089,10 @@ mod tests {
         assert!(fs::metadata(&store).unwrap().len() <= MAX_BYTES);
     }
     fn old_file(path: &Path) {
+        file_aged(path, 60);
+    }
+
+    fn file_aged(path: &Path, days: u64) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"fixture only").unwrap();
         File::options()
@@ -980,7 +1101,7 @@ mod tests {
             .unwrap()
             .set_times(
                 fs::FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(60 * 86400)),
+                    .set_modified(SystemTime::now() - Duration::from_secs(days * 86400)),
             )
             .unwrap();
     }

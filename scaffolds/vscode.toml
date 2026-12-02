@@ -1,0 +1,11 @@
+id = "vscode"
+name = "Visual Studio Code"
+homepage = "https://code.visualstudio.com/"
+risk = "low"
+disclaimer = "标记包含编辑器程序与产品信息的安装目录。"
+detect = []
+scope = []
+
+[match]
+name_contains = ["Microsoft VS Code"]
+must_have_child = ["Code.exe", "resources/app/product.json"]

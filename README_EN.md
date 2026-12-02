@@ -4,9 +4,13 @@ A portable Windows disk analyzer with an AI conversation interface and rule-base
 
 [中文说明](README.md) · [Download](https://github.com/OmoriRay/Pinkbin/releases/latest)
 
-Current version: **0.11.7**, Windows 10 / 11 x64. Download `Pinkbin_0.11.7_windows_x64.zip` from Releases, extract it into a writable folder, and run `Pinkbin.exe`. Do not run it directly from the archive. WebView2 Runtime is required.
+Current source version **0.11.9**, Windows 10 / 11 x64. Download the portable ZIP for the release you want, extract it into a writable folder, and run `Pinkbin.exe`. Do not run it directly from the archive. WebView2 Runtime is required.
 
 Pinkbin removes Studio, adds fixed-drive and known-cache checks, cleanup history, file information copying, scan reconnection after UI reload, pre-scan AI chat, response timing, a connection test and HTTP connection reuse.
+
+Version 0.11.9 preserves the live window size on F5, reopens the previous cleanup tab and restores valid backend results and selections. Conversation text and completed overviews survive a page reload without repeating the overview request.
+
+Version 0.11.8 keeps shared scan results per drive and refreshes only missing or expired drives. It also fixes native Anthropic requests, empty AI replies, dropped file context, and stale results after a scan fails to start.
 
 Version 0.11.7 activates the existing window when launched again from the same portable directory, restores minimized windows and blocks a conflicting legacy version. Separate portable directories stay independent. Rules v7 add 30-day OBS session/crash reports, Stability Matrix archives and Unreal CrashReportClient backup logs while retaining current logs, the latest OBS reports and application data.
 
@@ -26,7 +30,7 @@ The v5 catalog adds strictly identified expired Hugging Face Xet shards (45+ day
 
 Version 0.10.1 fixes large files disappearing from crowded space trees: sibling files and directories receive display slots before descending into details, retaining the existing size/tag priorities and budgets. Revisiting C after D reuses the same scan identity without another AI overview; an explicit fresh scan still produces one. Only a bounded set of identities is remembered in memory; cleanup rules and portable data remain unchanged.
 
-Full-drive analysis and cleanup now share one guarded metadata traversal. Within the same process, a completed inventory can be reused for 15 minutes, concurrent requests join the current job, and expanding C to C/D/E only traverses D/E. The normal Scan button prefers reuse; the refresh icon and cleanup's Recheck action request fresh data. Cleanup invalidates old plans and trees, and deletion still verifies live file identity, ancestors and process state. Reusing an identical result does not repeat the AI overview. Shared inventories remain in memory and disappear on exit. Full-drive analysis now uses the complete walk rather than the MFT-only tree fast path; standalone folder analysis retains the original scanner. The v4 cleanup catalog is unchanged.
+Full-drive analysis and cleanup now share one guarded metadata traversal. Within the same process, each drive's scan inventory can be reused for 15 minutes, concurrent requests join the current job, and expanding C to C/D/E only traverses D/E. The normal Scan button prefers reuse; the refresh icon and cleanup's Recheck action request fresh data. Cleanup invalidates old plans and trees, and deletion still verifies live file identity, ancestors and process state. Reusing an identical result does not repeat the AI overview. Shared inventories remain in memory and disappear on exit. Full-drive analysis now uses the complete walk rather than the MFT-only tree fast path; standalone folder analysis retains the original scanner. The v4 cleanup catalog is unchanged.
 
 Settings and application data live in **PinkbinData beside the executable**. Move that folder and the rules directory together with the executable. It contains local AI configuration and must not be committed or shared.
 

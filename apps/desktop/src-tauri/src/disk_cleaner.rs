@@ -17,7 +17,7 @@ use tauri::{Emitter, Manager, State};
 mod quick;
 mod quick_locations;
 mod shared;
-use shared::SharedInventory;
+use shared::DriveCapture;
 pub(crate) use shared::{
     epoch as shared_epoch, home_scan as shared_home_scan, invalidate as invalidate_shared_scan,
 };
@@ -51,7 +51,7 @@ impl Drop for OperationLease {
 #[derive(Default, Clone)]
 pub struct DiskCleanerState(
     Arc<Mutex<Inner>>,
-    Arc<crate::shared_scan::Coordinator<SharedInventory>>,
+    Arc<crate::shared_scan::Coordinator<DriveCapture>>,
 );
 #[derive(Default)]
 struct Inner {
@@ -145,14 +145,7 @@ pub fn start_disk_cleanup_scan(
     if let Some(s) = session_snapshot(state.inner())?.filter(|s| s.status == "running") {
         return Ok(s);
     }
-    if scan_id.is_empty()
-        || scan_id.len() > 128
-        || !scan_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("扫描编号无效".into());
-    }
+    validate_scan_id(&scan_id)?;
     let available = fixed_drives()?;
     if drive_ids.is_empty() || drive_ids.len() > 26 {
         return Err("请选择本地磁盘".into());
@@ -253,46 +246,20 @@ enum Recommendation {
     Full {
         rule: crate::full_cleanup_rules::Match,
         context: Arc<crate::full_cleanup_rules::Context>,
+        software: Arc<str>,
     },
     Cache(Box<crate::cache_cleaner::RecommendedTarget>),
 }
 impl Recommendation {
-    fn selection_id(&self) -> String {
-        let id = match self {
+    fn software_id(&self) -> &str {
+        match self {
             Self::Cache(target) => target.id(),
-            Self::Full { rule, context } => {
-                let catalog = &context.catalog;
-                let profile = catalog
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == rule.rule_id.as_ref());
-                catalog
-                    .legacy
-                    .iter()
-                    .find(|legacy| {
-                        legacy.id == rule.rule_id.as_ref()
-                            || profile.is_some_and(|profile| {
-                                profile.family == legacy.family
-                                    && profile.locations.iter().any(|location| {
-                                        location.root
-                                            == if legacy.family == "electron" {
-                                                "roaming"
-                                            } else {
-                                                "local"
-                                            }
-                                            && location
-                                                .path
-                                                .replace('\\', "/")
-                                                .eq_ignore_ascii_case(
-                                                    &legacy.prefix.replace('\\', "/"),
-                                                )
-                                    })
-                            })
-                    })
-                    .map_or(rule.rule_id.as_ref(), |legacy| legacy.id.as_str())
-            }
-        };
-        format!("software:{id}")
+            Self::Full { software, .. } => software,
+        }
+    }
+    #[cfg(test)]
+    fn selection_id(&self) -> String {
+        format!("software:{}", self.software_id())
     }
     fn id(&self) -> &'static str {
         match self {
@@ -316,17 +283,45 @@ impl Recommendation {
         &self,
         path: &Path,
         modified: SystemTime,
-        running: &impl Fn(&str) -> Result<bool, String>,
+        running: &impl Fn(&[String]) -> Result<bool, String>,
         held: Option<&File>,
     ) -> bool {
         match self {
-            Self::Full { rule, context } => {
+            Self::Full { rule, context, .. } => {
                 context.identify(path, modified, SystemTime::now()).as_ref() == Some(rule)
-                    && rule.processes.iter().all(|name| running(name) == Ok(false))
+                    && (rule.processes.is_empty() || running(&rule.processes) == Ok(false))
             }
             Self::Cache(target) => target.valid_with_running(running, held),
         }
     }
+}
+fn software_id<'a>(catalog: &'a crate::rule_catalog::Catalog, rule_id: &'a str) -> &'a str {
+    let profile = catalog
+        .profiles
+        .iter()
+        .find(|profile| profile.id == rule_id);
+    catalog
+        .legacy
+        .iter()
+        .find(|legacy| {
+            legacy.id == rule_id
+                || profile.is_some_and(|profile| {
+                    let root = if legacy.family == "electron" {
+                        "roaming"
+                    } else {
+                        "local"
+                    };
+                    profile.family == legacy.family
+                        && profile.locations.iter().any(|location| {
+                            location.root == root
+                                && location
+                                    .path
+                                    .replace('\\', "/")
+                                    .eq_ignore_ascii_case(&legacy.prefix.replace('\\', "/"))
+                        })
+                })
+        })
+        .map_or(rule_id, |legacy| legacy.id.as_str())
 }
 struct Directory {
     path: PathBuf,
@@ -398,6 +393,42 @@ struct Group {
     file_count: u64,
     bytes: u64,
     entries: Vec<Entry>,
+}
+fn manual_groups() -> Vec<Group> {
+    CATEGORIES
+        .into_iter()
+        .map(|id| Group {
+            id,
+            title: title(id),
+            description: description(id),
+            risk: "review",
+            file_count: 0,
+            bytes: 0,
+            entries: Vec::new(),
+        })
+        .collect()
+}
+impl Group {
+    fn push(&mut self, file: &mut Candidate, index: usize) {
+        file.id = format!("file-{index}");
+        self.file_count += 1;
+        self.bytes += file.stamp.size;
+        self.entries.push(Entry {
+            id: file.id.clone(),
+            category: self.id,
+            title: file
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            risk: self.risk,
+            size: file.stamp.size,
+            path: file.path.to_string_lossy().into(),
+            modified: chrono::DateTime::<chrono::Utc>::from(file.stamp.modified).to_rfc3339(),
+            default_selected: false,
+        });
+    }
 }
 #[derive(Serialize, Clone)]
 struct Entry {
@@ -487,40 +518,20 @@ fn text_error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn attach_recommended_inner(
+fn attach_recommended(
     app: &tauri::AppHandle,
-    snapshot: &mut Option<Snapshot>,
-    preview: &mut Preview,
-    roots: &[(String, PathBuf)],
+    snapshot: &mut Snapshot,
+    info: &mut crate::cache_cleaner::RecommendedPreview,
+    root: &(String, PathBuf),
     cancel: &AtomicBool,
-    publish_progress: bool,
+    memory: usize,
 ) {
-    let Some(saved) = snapshot.as_mut() else {
-        return;
-    };
-    if cancel.load(Ordering::Acquire) {
-        return;
-    }
-    let mut event = progress(
-        &preview.scan_id,
-        roots.last().map_or("", |(id, _)| id),
-        &preview.stats,
-    );
-    event.phase = "recommendations";
-    if publish_progress {
-        if let Ok(mut inner) = app.state::<DiskCleanerState>().0.lock() {
-            if let Some(session) = inner.session.as_mut() {
-                session.progress = Some(event.clone());
-            }
-        }
-        let _ = app.emit("disk-cleanup-progress", event);
-    }
-    let selected: Vec<_> = roots.iter().map(|(_, root)| root.clone()).collect();
-    let (cache, mut info) = match app.path().local_data_dir() {
+    let selected = std::slice::from_ref(&root.1);
+    let (cache, extra) = match app.path().local_data_dir() {
         Ok(base) => crate::cache_cleaner::prepare_recommended(
             &base,
             app.path().data_dir().ok().as_deref(),
-            &selected,
+            selected,
             cancel,
         ),
         Err(_) => (
@@ -528,16 +539,16 @@ fn attach_recommended_inner(
             crate::cache_cleaner::RecommendedPreview::unavailable(),
         ),
     };
-    if let Some(previous) = &preview.recommended {
-        info.blocked_apps.extend(previous.blocked_apps.clone());
-        info.limited |= previous.limited;
-    }
-    let mut candidates = RecommendedCollector::new(RECOMMENDED_MEMORY_LIMIT, RECOMMENDED_LIMIT);
-    for file in saved.recommended.take().unwrap_or_default() {
+    info.blocked_apps.extend(extra.blocked_apps);
+    info.limited |= extra.limited;
+    info.warning = extra.warning;
+    let Some(cache) = cache else { return };
+    let mut candidates = RecommendedCollector::new(memory, RECOMMENDED_LIMIT);
+    for file in snapshot.recommended.take().unwrap_or_default() {
         candidates.push(file);
     }
     let mut directories = HashMap::new();
-    for target in cache.into_iter().flat_map(|plan| plan.into_targets()) {
+    for target in cache.into_targets() {
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -563,7 +574,9 @@ fn attach_recommended_inner(
             info.limited = true;
             continue;
         }
-        if let Some(candidate) = cache_candidate(target, roots, &mut directories) {
+        if let Some(candidate) =
+            cache_candidate(target, std::slice::from_ref(root), &mut directories)
+        {
             candidates.push(candidate);
             // Candidate chains own their directories; cap auxiliary strong references.
             if directories.len() > 512 {
@@ -574,10 +587,8 @@ fn attach_recommended_inner(
         }
     }
     info.limited |= candidates.limited;
-    finish_recommendations(saved, &mut info, candidates.into_files());
-    saved.created = SystemTime::now();
-    preview.created_at = chrono::Utc::now().to_rfc3339();
-    preview.recommended = Some(info);
+    let candidates = candidates.into_files();
+    snapshot.recommended = (!candidates.is_empty()).then_some(candidates);
 }
 
 #[cfg(test)]
@@ -611,9 +622,12 @@ fn take_recommended_selected(
             .unwrap()
             .iter()
             .filter_map(|file| file.recommendation.as_ref())
-            .map(Recommendation::selection_id)
+            .map(Recommendation::software_id)
             .collect();
-        let unique: HashSet<_> = ids.iter().cloned().collect();
+        let unique: HashSet<_> = ids
+            .iter()
+            .filter_map(|id| id.strip_prefix("software:"))
+            .collect();
         if ids.is_empty()
             || ids.len() > 512
             || unique.len() != ids.len()
@@ -632,7 +646,7 @@ fn take_recommended_selected(
         plan.candidates.retain(|file| {
             file.recommendation
                 .as_ref()
-                .is_some_and(|rule| selected.contains(&rule.selection_id()))
+                .is_some_and(|rule| selected.contains(rule.software_id()))
         });
     }
     Ok(plan)
@@ -704,7 +718,7 @@ pub fn execute_recommended_cleanup(
                 &ids,
                 &app_data,
                 crate::direct_delete::delete,
-                crate::cache_cleaner::browser_running,
+                crate::cache_cleaner::processes_running,
                 ExecutionPolicy {
                     batched: true,
                     notify: Some(&mut notify),
@@ -824,9 +838,6 @@ fn finish_recommendations(
         .retain(|file| seen.insert(file.path.clone()) && identities.insert(file.stamp.identity));
     info.limited |= candidates.len() > RECOMMENDED_LIMIT;
     candidates.truncate(RECOMMENDED_LIMIT);
-    info.groups.clear();
-    info.file_count = 0;
-    info.bytes = 0;
     let mut memory = 0usize;
     candidates.retain(|file| {
         memory = memory.saturating_add(candidate_cost(&file.path, &file.parent));
@@ -836,27 +847,39 @@ fn finish_recommendations(
         }
         true
     });
+    show_recommendations(snapshot, info, candidates);
+}
+
+fn show_recommendations(
+    snapshot: &mut Snapshot,
+    info: &mut crate::cache_cleaner::RecommendedPreview,
+    mut candidates: Vec<Candidate>,
+) {
+    info.groups.clear();
+    info.file_count = 0;
+    info.bytes = 0;
+    let mut group_indices = HashMap::new();
     for (index, file) in candidates.iter_mut().enumerate() {
         file.id = format!("quick-{index}");
         let rule = file.recommendation.as_ref().unwrap();
-        let selection_id = rule.selection_id();
         file.category = rule.id();
-        if let Some(group) = info.groups.iter_mut().find(|group| {
-            group.id == selection_id
-                && group.title == rule.title()
-                && group.category == rule.category()
-        }) {
-            group.file_count += 1;
-            group.bytes = group.bytes.saturating_add(file.stamp.size);
-        } else {
-            info.groups.push(crate::cache_cleaner::RecommendedGroup {
-                id: selection_id,
-                category: rule.category(),
-                title: rule.title().into(),
-                file_count: 1,
-                bytes: file.stamp.size,
+        let category = rule.category();
+        let label = rule.title();
+        let group = *group_indices
+            .entry((rule.software_id(), label, category))
+            .or_insert_with(|| {
+                let index = info.groups.len();
+                info.groups.push(crate::cache_cleaner::RecommendedGroup {
+                    id: format!("software:{}", rule.software_id()),
+                    category,
+                    title: label.into(),
+                    file_count: 0,
+                    bytes: 0,
+                });
+                index
             });
-        }
+        info.groups[group].file_count += 1;
+        info.groups[group].bytes = info.groups[group].bytes.saturating_add(file.stamp.size);
         info.file_count += 1;
         info.bytes = info.bytes.saturating_add(file.stamp.size);
     }
@@ -937,30 +960,6 @@ fn fixed_drives() -> Result<Vec<Drive>, String> {
 }
 
 #[tauri::command]
-pub async fn preview_disk_cleanup(
-    app: tauri::AppHandle,
-    state: State<'_, DiskCleanerState>,
-    drive_ids: Vec<String>,
-    scan_id: String,
-) -> Result<Preview, String> {
-    let shared = state.inner().clone();
-    start_disk_cleanup_scan(app, state, drive_ids, scan_id, None, None)?;
-    loop {
-        let session = session_snapshot(&shared)?.ok_or("检查任务不存在")?;
-        match session.status {
-            "completed" => {
-                return session
-                    .preview
-                    .as_deref()
-                    .cloned()
-                    .ok_or("检查结果不可用".into())
-            }
-            "running" => tokio::time::sleep(Duration::from_millis(200)).await,
-            _ => return Err(session.error.unwrap_or_else(|| "检查已取消".into())),
-        }
-    }
-}
-#[tauri::command]
 pub fn cancel_disk_cleanup_scan(
     state: State<'_, DiskCleanerState>,
     scan_id: String,
@@ -1006,7 +1005,7 @@ fn register_scan(state: &DiskCleanerState, scan_id: &str) -> Result<Arc<AtomicBo
     inner.active = Some((scan_id.into(), cancel.clone()));
     Ok(cancel)
 }
-fn request_cancel(state: &DiskCleanerState, scan_id: &str) -> Result<bool, String> {
+pub(crate) fn validate_scan_id(scan_id: &str) -> Result<(), String> {
     if scan_id.is_empty()
         || scan_id.len() > 128
         || !scan_id
@@ -1015,6 +1014,10 @@ fn request_cancel(state: &DiskCleanerState, scan_id: &str) -> Result<bool, Strin
     {
         return Err("扫描编号无效".into());
     }
+    Ok(())
+}
+fn request_cancel(state: &DiskCleanerState, scan_id: &str) -> Result<bool, String> {
+    validate_scan_id(scan_id)?;
     let mut inner = state.0.lock().map_err(text_error)?;
     if let Some((active, cancel)) = &inner.active {
         if active == scan_id {
@@ -1223,6 +1226,7 @@ struct Limits {
     candidates: usize,
     per_group: usize,
     memory: usize,
+    recommended_memory: usize,
     duration: Duration,
     depth: usize,
 }
@@ -1232,6 +1236,7 @@ impl Default for Limits {
             candidates: CANDIDATE_LIMIT,
             per_group: PER_GROUP_LIMIT,
             memory: CANDIDATE_MEMORY_LIMIT,
+            recommended_memory: RECOMMENDED_MEMORY_LIMIT,
             duration: TTL,
             depth: MAX_DEPTH,
         }
@@ -1311,7 +1316,7 @@ impl RecommendedCollector {
         self.sequence += 1;
     }
     fn into_files(self) -> Vec<Candidate> {
-        self.files.into_values().collect()
+        self.files.into_values().rev().collect()
     }
 }
 #[derive(Serialize, Default, Clone)]
@@ -1490,15 +1495,9 @@ fn scan_roots_routed(
     routes: Option<&quick_locations::Routes>,
 ) -> (Option<Snapshot>, Preview) {
     let context = Arc::new(rules.clone());
-    let mut recommended = RecommendedCollector::new(
-        if limits.memory == CANDIDATE_MEMORY_LIMIT {
-            RECOMMENDED_MEMORY_LIMIT
-        } else {
-            limits.memory
-        },
-        RECOMMENDED_LIMIT,
-    );
+    let mut recommended = RecommendedCollector::new(limits.recommended_memory, RECOMMENDED_LIMIT);
     let mut running = HashMap::new();
+    let mut software_ids: HashMap<Arc<str>, Arc<str>> = HashMap::new();
     let mut blocked_apps = HashSet::new();
     let mut learned = quick_locations::Hints::new(roots.iter().map(|(_, root)| root.clone()));
     let mut walk_limited = false;
@@ -1511,18 +1510,7 @@ fn scan_roots_routed(
         plan_id: token(),
         scan_id: scan_id.into(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        groups: CATEGORIES
-            .into_iter()
-            .map(|id| Group {
-                id,
-                title: title(id),
-                description: description(id),
-                risk: "review",
-                file_count: 0,
-                bytes: 0,
-                entries: Vec::new(),
-            })
-            .collect(),
+        groups: manual_groups(),
         stats: Stats::default(),
         warnings: Vec::new(),
         recommended: None,
@@ -1537,9 +1525,6 @@ fn scan_roots_routed(
     let mut candidates = Vec::new();
     let mut retained_bytes = 0usize;
     'volumes: for (drive_id, root) in roots {
-        if let Some(sink) = trees.as_deref_mut() {
-            sink.begin_root(root);
-        }
         if cancel.load(Ordering::Acquire) {
             break;
         }
@@ -1747,9 +1732,6 @@ fn scan_roots_routed(
                 if !closed {
                     if !rule.app.is_empty() {
                         blocked_apps.insert(rule.app.to_string());
-                        if let Some(sink) = trees.as_deref_mut() {
-                            sink.blocked(&rule.app);
-                        }
                     }
                 } else {
                     let cost = candidate_cost(&path, &frame.directory);
@@ -1769,6 +1751,12 @@ fn scan_roots_routed(
                                 stamp: saved,
                                 parent: frame.directory.clone(),
                                 recommendation: Some(Recommendation::Full {
+                                    software: software_ids
+                                        .entry(rule.rule_id.clone())
+                                        .or_insert_with(|| {
+                                            Arc::from(software_id(&context.catalog, &rule.rule_id))
+                                        })
+                                        .clone(),
                                     rule,
                                     context: context.clone(),
                                 }),
@@ -1793,7 +1781,7 @@ fn scan_roots_routed(
             // per candidate. This bounds adversarial deep/long-path result payloads too.
             let cost = candidate_cost(&path, &frame.directory);
             if candidates.len() >= limits.candidates
-                || group.entries.len() >= limits.per_group
+                || group.file_count as usize >= limits.per_group
                 || retained_bytes.saturating_add(cost) > limits.memory
             {
                 preview.stats.limited = true;
@@ -1817,32 +1805,21 @@ fn scan_roots_routed(
                     continue;
                 }
             };
-            let id = format!("file-{}", candidates.len());
-            retained_bytes = retained_bytes.saturating_add(cost);
-            group.file_count += 1;
-            group.bytes = group.bytes.saturating_add(file_stamp.size);
-            group.entries.push(Entry {
-                id: id.clone(),
-                category,
-                title: path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into(),
-                risk: "review",
-                size: file_stamp.size,
-                path: path.to_string_lossy().into(),
-                modified: chrono::DateTime::<chrono::Utc>::from(file_stamp.modified).to_rfc3339(),
-                default_selected: false,
-            });
-            candidates.push(Candidate {
-                id,
+            retained_bytes += cost;
+            let mut candidate = Candidate {
+                id: String::new(),
                 category,
                 path,
                 stamp: file_stamp,
                 parent: frame.directory.clone(),
                 recommendation: None,
-            });
+            };
+            if trees.is_none() {
+                group.push(&mut candidate, candidates.len());
+            } else {
+                group.file_count += 1;
+            }
+            candidates.push(candidate);
         }
         notify(drive_id, &preview.stats);
     }
@@ -1893,7 +1870,12 @@ fn scan_roots_routed(
         limited: walk_limited || recommended.limited,
         ..Default::default()
     };
-    finish_recommendations(&mut snapshot, &mut info, recommended.into_files());
+    let recommendations = recommended.into_files();
+    if trees.is_some() {
+        snapshot.recommended = (!recommendations.is_empty()).then_some(recommendations);
+    } else {
+        finish_recommendations(&mut snapshot, &mut info, recommendations);
+    }
     preview.recommended = Some(info);
     (Some(snapshot), preview)
 }
@@ -1961,11 +1943,11 @@ fn candidate_cost(path: &Path, parent: &Directory) -> usize {
 }
 #[cfg(test)]
 fn valid_candidate(c: &Candidate) -> bool {
-    valid_candidate_with_running(c, &crate::cache_cleaner::browser_running, None)
+    valid_candidate_with_running(c, &crate::cache_cleaner::processes_running, None)
 }
 fn valid_candidate_with_running(
     c: &Candidate,
-    running: &impl Fn(&str) -> Result<bool, String>,
+    running: &impl Fn(&[String]) -> Result<bool, String>,
     held: Option<&File>,
 ) -> bool {
     c.path.parent() == Some(c.parent.path.as_path())
@@ -2059,8 +2041,10 @@ pub async fn execute_disk_cleanup(
     .map_err(text_error)?
 }
 fn log_line(log: &mut File, plan: &str, path: &Path, status: &str) -> Result<(), String> {
-    serde_json::to_writer(&mut *log, &serde_json::json!({"plan_id": plan, "path": path, "status": status, "timestamp": chrono::Utc::now().to_rfc3339()})).map_err(text_error)?;
-    log.write_all(b"\n")
+    let event = serde_json::json!({"plan_id": plan, "path": path, "status": status, "timestamp": chrono::Utc::now().to_rfc3339()});
+    let mut row = serde_json::to_vec(&event).map_err(text_error)?;
+    row.push(b'\n');
+    log.write_all(&row)
         .and_then(|_| log.sync_all())
         .map_err(text_error)
 }
@@ -2075,7 +2059,7 @@ fn execute_recorded(
         ids,
         app_data,
         recycle,
-        crate::cache_cleaner::browser_running,
+        crate::cache_cleaner::processes_running,
     )
 }
 fn execute_recorded_with_running(
@@ -2083,7 +2067,7 @@ fn execute_recorded_with_running(
     ids: &[String],
     app_data: &Path,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
 ) -> Result<CacheResult, String> {
     execute_recorded_policy(
         snapshot,
@@ -2099,7 +2083,7 @@ fn execute_recorded_policy(
     ids: &[String],
     app_data: &Path,
     recycle: impl FnMut(&Path, &File) -> Result<(), String>,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     policy: ExecutionPolicy<'_>,
 ) -> Result<CacheResult, String> {
     if policy.batched
@@ -2121,10 +2105,8 @@ fn execute_recorded_policy(
             selected.contains(c.id.as_str())
                 && categories.insert((
                     c.category,
-                    c.recommendation.as_ref().map(Recommendation::selection_id),
-                    c.recommendation
-                        .as_ref()
-                        .map(|rule| rule.title().to_owned()),
+                    c.recommendation.as_ref().map(Recommendation::software_id),
+                    c.recommendation.as_ref().map(Recommendation::title),
                 ))
         })
         .enumerate()
@@ -2197,7 +2179,7 @@ fn execute_files_with_logger(
         app_data,
         &mut recycle,
         &mut logger,
-        crate::cache_cleaner::browser_running,
+        crate::cache_cleaner::processes_running,
     )
 }
 #[cfg(test)]
@@ -2207,7 +2189,7 @@ fn execute_files_with_logger_and_running(
     app_data: &Path,
     mut recycle: impl FnMut(&Path, &File) -> Result<(), String>,
     mut logger: impl FnMut(&mut File, &str, &Path, &str) -> Result<(), String>,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
 ) -> Result<CacheResult, String> {
     execute_files_with_policy(
         snapshot,
@@ -2225,7 +2207,7 @@ fn execute_files_with_policy(
     app_data: &Path,
     mut recycle: impl FnMut(&Path, &File) -> Result<(), String>,
     mut logger: impl FnMut(&mut File, &str, &Path, &str) -> Result<(), String>,
-    running: impl Fn(&str) -> Result<bool, String>,
+    running: impl Fn(&[String]) -> Result<bool, String>,
     mut policy: ExecutionPolicy<'_>,
 ) -> Result<CacheResult, String> {
     safe_ancestors(app_data).map_err(text_error)?;
@@ -2308,36 +2290,37 @@ fn execute_files_with_policy(
             continue;
         }
         // Revalidate after durable pending, then delete the same held file.
-        if stamp_handle(&target_handle, false).ok().as_ref() != Some(&c.stamp)
+        let status = if stamp_handle(&target_handle, false).ok().as_ref() != Some(&c.stamp)
             || !valid_candidate_with_running(c, &running, Some(&target_handle))
         {
             result.skipped_files += 1;
-            continue;
-        }
-        let action = recycle(&c.path, &target_handle);
-        drop(target_handle);
-        let status = match action {
-            Ok(()) if matches!(fs::symlink_metadata(&c.path), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
-            {
-                result.deleted_files += 1;
-                result.deleted_bytes = result.deleted_bytes.saturating_add(c.stamp.size);
-                "success"
-            }
-            Ok(()) => {
-                result.failed_files += 1;
-                if !result.messages.iter().any(|m| m.contains("未能确认")) {
-                    result
-                        .messages
-                        .push("部分文件未能确认直接删除，未计入成功数量。".into());
+            "skipped"
+        } else {
+            let action = recycle(&c.path, &target_handle);
+            drop(target_handle);
+            match action {
+                Ok(()) if matches!(fs::symlink_metadata(&c.path), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    result.deleted_files += 1;
+                    result.deleted_bytes = result.deleted_bytes.saturating_add(c.stamp.size);
+                    "success"
                 }
-                "uncertain"
-            }
-            Err(error) => {
-                result.failed_files += 1;
-                if result.messages.len() < 8 {
-                    result.messages.push(format!("文件未能确认删除：{error}"));
+                Ok(()) => {
+                    result.failed_files += 1;
+                    if !result.messages.iter().any(|m| m.contains("未能确认")) {
+                        result
+                            .messages
+                            .push("部分文件未能确认直接删除，未计入成功数量。".into());
+                    }
+                    "uncertain"
                 }
-                "failed"
+                Err(error) => {
+                    result.failed_files += 1;
+                    if result.messages.len() < 8 {
+                        result.messages.push(format!("文件未能确认删除：{error}"));
+                    }
+                    "failed"
+                }
             }
         };
         if logger(&mut log, &snapshot.id, &c.path, status).is_err() {
@@ -2357,6 +2340,65 @@ fn execute_files_with_policy(
 mod tests {
     use super::*;
     use std::fs::FileTimes;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "local timings depend on process count and disk flushing"]
+    fn cleanup_io_timing() {
+        use crate::cache_cleaner::{browser_running, processes_running};
+        const FILES: usize = 200;
+        let names = [
+            "pinkbin-benchmark-one.exe",
+            "pinkbin-benchmark-two.exe",
+            "pinkbin-benchmark-three.exe",
+            "pinkbin-benchmark-four.exe",
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = tmp.path().join("fixture.tmp");
+        let mut old_proc = Vec::new();
+        let mut new_proc = Vec::new();
+        let mut old_log = Vec::new();
+        let mut new_log = Vec::new();
+        for trial in 0..3 {
+            let started = Instant::now();
+            for _ in 0..FILES * 2 {
+                for name in names {
+                    assert_eq!(browser_running(name), Ok(false));
+                }
+            }
+            old_proc.push(started.elapsed());
+            let started = Instant::now();
+            for _ in 0..FILES * 2 {
+                assert_eq!(processes_running(&names), Ok(false));
+            }
+            new_proc.push(started.elapsed());
+            let mut before =
+                File::create(tmp.path().join(format!("before-{trial}.jsonl"))).unwrap();
+            let started = Instant::now();
+            for _ in 0..FILES {
+                for status in ["pending", "success"] {
+                    let event = serde_json::json!({"plan_id": "fixture", "path": fixture, "status": status, "timestamp": chrono::Utc::now().to_rfc3339()});
+                    serde_json::to_writer(&mut before, &event).unwrap();
+                    before.write_all(b"\n").unwrap();
+                    before.sync_all().unwrap();
+                }
+            }
+            old_log.push(started.elapsed());
+            let mut after = File::create(tmp.path().join(format!("after-{trial}.jsonl"))).unwrap();
+            let started = Instant::now();
+            for _ in 0..FILES {
+                log_line(&mut after, "fixture", &fixture, "pending").unwrap();
+                log_line(&mut after, "fixture", &fixture, "success").unwrap();
+            }
+            new_log.push(started.elapsed());
+        }
+        old_proc.sort();
+        new_proc.sort();
+        old_log.sort();
+        new_log.sort();
+        eprintln!("files={FILES} aliases=4 process_before_ms={} process_after_ms={} durable_log_before_ms={} durable_log_after_ms={}",
+            old_proc[1].as_millis(), new_proc[1].as_millis(), old_log[1].as_millis(), new_log[1].as_millis());
+    }
 
     #[test]
     fn cancelling_shared_session_finishes_waiting_and_old_worker_cannot_replace_new_session() {
@@ -2770,7 +2812,11 @@ mod tests {
             logs.path(),
             crate::direct_delete::delete,
             log_line,
-            |name| Ok(name.eq_ignore_ascii_case("Cherry Studio.exe")),
+            |names| {
+                Ok(names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("Cherry Studio.exe")))
+            },
         )
         .unwrap();
         assert_eq!(result.deleted_files, 0);
@@ -3225,7 +3271,7 @@ mod tests {
             data.path(),
             crate::direct_delete::delete,
             log_line,
-            |name| Ok(name == "Code.exe"),
+            |names| Ok(names.iter().any(|name| name == "Code.exe")),
         )
         .unwrap();
         assert_eq!(result.deleted_files, 0);
@@ -3247,6 +3293,7 @@ mod tests {
             &AtomicBool::new(false),
             Limits {
                 memory: 1,
+                recommended_memory: 1,
                 ..Limits::default()
             },
             &context,
@@ -3586,6 +3633,7 @@ mod tests {
             &AtomicBool::new(false),
             Limits {
                 memory: 1,
+                recommended_memory: 1,
                 ..Limits::default()
             },
             |_, _| {},
@@ -3746,6 +3794,46 @@ mod tests {
         assert!(log.contains("pending") && log.contains("success"));
         assert!(!tmp.path().join("a.tmp").exists());
     }
+    #[test]
+    fn process_start_after_pending_writes_matching_skipped_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let path = rule_file(tmp.path(), "user/AppData/Roaming/Code/GPUCache/item", 8);
+        let (mut plan, _) = scan_rules(tmp.path(), &rule_context(tmp.path()), |_| Ok(false));
+        plan.candidates = plan.recommended.take().unwrap();
+        let pending_synced = std::cell::Cell::new(false);
+        let outcome = execute_files_with_logger_and_running(
+            &plan,
+            &selected(&plan),
+            logs.path(),
+            |_, _| panic!("file must survive the second process check"),
+            |file, id, path, status| {
+                log_line(file, id, path, status)?;
+                if status == "pending" {
+                    pending_synced.set(true);
+                }
+                Ok(())
+            },
+            |_| Ok(pending_synced.get()),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.skipped_files, 1);
+        assert_eq!((outcome.deleted_files, outcome.failed_files), (0, 0));
+        assert!(path.is_file());
+        let records: Vec<serde_json::Value> = fs::read_to_string(outcome.log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for (record, status) in records.iter().zip(["pending", "skipped"]) {
+            assert_eq!(record["plan_id"], plan.id);
+            assert_eq!(Path::new(record["path"].as_str().unwrap()), path);
+            assert_eq!(record["status"], status);
+        }
+    }
+
     #[test]
     fn failed_pending_log_never_calls_recycle() {
         let tmp = tempfile::tempdir().unwrap();

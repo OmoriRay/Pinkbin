@@ -2,12 +2,12 @@
 //
 // Settings persist to localStorage under "pinkbin.advisor".
 
-import type { AdvisorRequest, AdvisorResponse } from './types';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from './env';
 
-async function advisorFetch(url: string, init: RequestInit, connectionMode: ConnectionMode = 'default'): Promise<Response> {
-  let response: Response;
+async function advisorJson(url: string, init: RequestInit, connectionMode: ConnectionMode = 'default') {
+  let status: number;
+  let body: string;
   if (isTauri) {
     try {
       const result = await invoke<{ status: number; body: string }>('advisor_http_request', {
@@ -16,20 +16,20 @@ async function advisorFetch(url: string, init: RequestInit, connectionMode: Conn
         body: String(init.body ?? ''),
         connectionMode,
       });
-      response = new Response(result.body, { status: result.status });
+      ({ status, body } = result);
     } catch (error) {
       throw new Error(typeof error === 'string' ? error : 'AI 网络请求失败，请检查接口地址和网络');
     }
   } else {
     try {
-      response = await fetch(url, { ...init, signal: AbortSignal.timeout(120_000) });
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(120_000) });
+      status = response.status;
+      body = await response.text();
     } catch {
       throw new Error('浏览器无法连接 AI 服务，可能是网络或服务商的跨域限制；请使用桌面版，或检查接口地址');
     }
   }
-  // Read once so HTML login pages, HTTP errors and empty replies get useful feedback.
-  const body = await response.text();
-  if (!response.ok) {
+  if (status < 200 || status >= 300) {
     let serviceCode: unknown;
     try {
       const data = JSON.parse(body);
@@ -38,18 +38,18 @@ async function advisorFetch(url: string, init: RequestInit, connectionMode: Conn
     if (serviceCode === 'GROUP_DELETED') {
       throw new Error('这个密钥所属的服务分组已被删除，请在中转站调整分组或更换有效密钥');
     }
-    const hint = response.status === 401 ? '密钥无效或已过期，请检查 API Key'
-      : response.status === 403 ? '服务商拒绝访问，请检查密钥权限和服务商限制'
-      : response.status === 404 ? '接口或模型未找到，请核对 Base URL 和模型名'
-      : response.status === 429 ? '请求过于频繁或额度不足，请检查服务商账户'
-      : response.status >= 500 ? 'AI 服务暂时不可用，请稍后重试'
+    const hint = status === 401 ? '密钥无效或已过期，请检查 API Key'
+      : status === 403 ? '服务商拒绝访问，请检查密钥权限和服务商限制'
+      : status === 404 ? '接口或模型未找到，请核对 Base URL 和模型名'
+      : status === 429 ? '请求过于频繁或额度不足，请检查服务商账户'
+      : status >= 500 ? 'AI 服务暂时不可用，请稍后重试'
       : 'AI 服务未能完成请求，请核对配置';
-    throw new Error(`${hint}（HTTP ${response.status}）`);
+    throw new Error(`${hint}（HTTP ${status}）`);
   }
-  try { JSON.parse(body); } catch {
+  if (!body.trim()) throw new Error('AI 服务已响应，但没有返回正文。请检查接口类型和模型设置。');
+  try { return JSON.parse(body); } catch {
     throw new Error('AI 接口返回了非 JSON 内容，请确认 Base URL 是 API 地址，而不是网站首页');
   }
-  return new Response(body, { status: response.status, headers: { 'Content-Type': 'application/json' } });
 }
 
 export type Provider = 'openai' | 'anthropic' | 'gemini' | 'ollama';
@@ -109,44 +109,16 @@ export function clearSettings() {
   localStorage.removeItem(STORAGE_KEY);
 }
 
-const SYSTEM_PROMPT = `You are Pinkbin's local file advisor. Given a folder's metadata, decide what it is and whether it can be cleaned. Reply in strict JSON ONLY, matching this schema exactly:
-
-{
-  "what": "string",
-  "category": "browser_cache|app_cache|package_cache|build_artifact|game_data|user_content|system|model_weights|unknown",
-  "safe_to_delete": true|false,
-  "risk": "low|medium|high",
-  "action": "keep|recycle|delete|custom",
-  "reasoning": "short string, one sentence",
-  "needs_inspection": true|false,
-  "suggested_scaffold": "string or null"
-}
-
-Rules:
-- If the metadata is insufficient, set safe_to_delete=false, needs_inspection=true and action="keep". Use category="unknown" if the type is unclear, and explain what needs checking.
-- A filename, path, large size or old modification date alone is not proof that a file is safe to delete.
-- "user_content" (Documents/Pictures/Music/Source code) is never safe_to_delete.
-- "model_weights" (HuggingFace, Ollama models) may be expensive to redownload; do not assume they are unused or safe to delete.
-- Do not include any prose outside the JSON object.`;
-
-function stripCodeFence(s: string): string {
-  let t = s.trim();
-  if (t.startsWith('```json')) t = t.slice(7);
-  else if (t.startsWith('```')) t = t.slice(3);
-  if (t.endsWith('```')) t = t.slice(0, -3);
-  return t.trim();
-}
-
 // Anthropic 响应里 content 是 block 数组，extended-thinking 模型（如 DeepSeek
 // 的 anthropic 兼容端点）会先返一个 {type:"thinking",...} 再返 {type:"text",...}，
 // 不能假设 content[0] 是 text。stop_reason="max_tokens" 时还可能根本没 text
 // block（thinking 把额度吃光），给明确错误而不是静默返回空串。
 function extractAnthropicText(data: unknown): string {
   const d = data as { content?: Array<{ type?: string; text?: string }>; stop_reason?: string };
-  const blocks = d?.content ?? [];
+  const blocks = Array.isArray(d?.content) ? d.content : [];
   const text = blocks
     .filter((b) => b?.type === 'text')
-    .map((b) => b?.text ?? '')
+    .map((b) => typeof b.text === 'string' ? b.text : '')
     .join('')
     .trim();
   if (!text) {
@@ -157,95 +129,6 @@ function extractAnthropicText(data: unknown): string {
     throw new Error(`AI 未返回正文（停止原因：${stop}）`);
   }
   return text;
-}
-
-export async function callAdvisor(
-  settings: AdvisorSettings,
-  req: AdvisorRequest,
-): Promise<AdvisorResponse> {
-  const userPrompt = JSON.stringify(req, null, 2);
-  let raw = '';
-
-  if (settings.provider === 'openai') {
-    const url = (settings.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
-    const r = await advisorFetch(`${url}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: settings.model,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-    }, settings.connectionMode);
-    if (!r.ok) throw new Error(`OpenAI ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    raw = data?.choices?.[0]?.message?.content ?? '';
-  } else if (settings.provider === 'anthropic') {
-    const url = (settings.baseUrl || 'https://api.anthropic.com').replace(/\/$/, '');
-    const r = await advisorFetch(`${url}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': settings.apiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({
-        model: settings.model,
-        max_tokens: 2048,
-        system: SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: userPrompt }],
-      }),
-    }, settings.connectionMode);
-    if (!r.ok) throw new Error(`Anthropic ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    raw = extractAnthropicText(data);
-  } else if (settings.provider === 'gemini') {
-    const url = (settings.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
-    const r = await advisorFetch(
-      `${url}/v1beta/models/${encodeURIComponent(settings.model)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
-        }),
-      },
-      settings.connectionMode,
-    );
-    if (!r.ok) throw new Error(`Gemini ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    raw = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-  } else if (settings.provider === 'ollama') {
-    const url = (settings.baseUrl || 'http://localhost:11434').replace(/\/$/, '');
-    const r = await advisorFetch(`${url}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: settings.model,
-        format: 'json',
-        stream: false,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-    }, settings.connectionMode);
-    if (!r.ok) throw new Error(`Ollama ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    raw = data?.message?.content ?? '';
-  }
-
-  if (!raw) throw new Error('AI 返回了空内容，请重试或检查模型设置');
-  return JSON.parse(stripCodeFence(raw)) as AdvisorResponse;
 }
 
 export function isConfigured(s: AdvisorSettings | null): s is AdvisorSettings {
@@ -290,15 +173,12 @@ export async function overviewChat(summary: object): Promise<string> {
 
 export async function testAdvisorConnection(settings: AdvisorSettings): Promise<{ durationMs: number }> {
   const startedAt = performance.now();
-  const reply = await runChatRaw(
+  await runChatRaw(
     '这是一次 API 连接测试，只需简短回应，不执行任何操作。',
     '请只回复 OK。',
     undefined,
     settings,
   );
-  if (!reply.trim()) {
-    throw new Error('服务已响应，但没有返回有效文字，请检查接口类型和模型设置');
-  }
   return { durationMs: performance.now() - startedAt };
 }
 
@@ -309,6 +189,13 @@ export async function freeChat(
 ): Promise<string> {
   const userText = context ? `${context}\n\n用户的问题：${userMessage}` : userMessage;
   return runChatRaw(CHAT_SYSTEM, userText, images);
+}
+
+function requireReply(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('AI 未返回有效正文，请重试或检查接口类型和模型设置。');
+  }
+  return value.trim();
 }
 
 async function runChatRaw(system: string, user: string, images?: ChatImage[], settingsOverride?: AdvisorSettings): Promise<string> {
@@ -327,7 +214,7 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
           { type: 'text', text: fullUser },
           ...imgs.map((img) => ({ type: 'image_url', image_url: { url: img.dataUrl } })),
         ];
-    const r = await advisorFetch(`${url}/chat/completions`, {
+    const data = await advisorJson(`${url}/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.apiKey}` },
       body: JSON.stringify({
@@ -338,9 +225,7 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
         ],
       }),
     }, settings.connectionMode);
-    if (!r.ok) throw new Error(`OpenAI ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    return data?.choices?.[0]?.message?.content?.trim() ?? '';
+    return requireReply(data?.choices?.[0]?.message?.content);
   }
   if (settings.provider === 'anthropic') {
     const url = (settings.baseUrl || 'https://api.anthropic.com').replace(/\/$/, '');
@@ -353,13 +238,13 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
           })),
           { type: 'text', text: fullUser },
         ];
-    const r = await advisorFetch(`${url}/v1/messages`, {
+    const data = await advisorJson(`${url}/v1/messages`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': settings.apiKey,
         'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
+        ...(!isTauri ? { 'anthropic-dangerous-direct-browser-access': 'true' } : {}),
       },
       body: JSON.stringify({
         model: settings.model,
@@ -368,8 +253,6 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
         messages: [{ role: 'user', content: userContent }],
       }),
     }, settings.connectionMode);
-    if (!r.ok) throw new Error(`Anthropic ${r.status}: ${await r.text()}`);
-    const data = await r.json();
     return extractAnthropicText(data);
   }
   if (settings.provider === 'gemini') {
@@ -378,7 +261,7 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
     for (const img of imgs) {
       parts.push({ inline_data: { mime_type: img.mimeType, data: dataUrlBase64(img.dataUrl) } });
     }
-    const r = await advisorFetch(
+    const data = await advisorJson(
       `${url}/v1beta/models/${encodeURIComponent(settings.model)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`,
       {
         method: 'POST',
@@ -391,15 +274,17 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
       },
       settings.connectionMode,
     );
-    if (!r.ok) throw new Error(`Gemini ${r.status}: ${await r.text()}`);
-    const data = await r.json();
-    return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
+    const replyParts: unknown = data?.candidates?.[0]?.content?.parts;
+    return requireReply(Array.isArray(replyParts) ? replyParts
+      .filter(part => part?.thought !== true && typeof part?.text === 'string')
+      .map(part => part.text)
+      .join('') : undefined);
   }
   // ollama — uses `images` field (array of base64) on the message.
   const url = (settings.baseUrl || 'http://localhost:11434').replace(/\/$/, '');
   const userMsg: Record<string, unknown> = { role: 'user', content: fullUser };
   if (imgs.length > 0) userMsg.images = imgs.map((i) => dataUrlBase64(i.dataUrl));
-  const r = await advisorFetch(`${url}/api/chat`, {
+  const data = await advisorJson(`${url}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -411,7 +296,5 @@ async function runChatRaw(system: string, user: string, images?: ChatImage[], se
       ],
     }),
   }, settings.connectionMode);
-  if (!r.ok) throw new Error(`Ollama ${r.status}: ${await r.text()}`);
-  const data = await r.json();
-  return data?.message?.content?.trim() ?? '';
+  return requireReply(data?.message?.content);
 }
